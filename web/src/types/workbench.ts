@@ -2,8 +2,9 @@ export type GateType = "filing" | "privilege" | "binding";
 export type VerdictType = "ALLOW" | "BLOCK" | "HOLD";
 export type DocumentStatus = "Verified" | "Flagged" | "Unverified: Manual Review";
 export type CitationStatus = "Verified" | "Not Found" | "Unverified";
-export type HostKind = "word" | "browser";
+export type HostKind = "word" | "outlook" | "browser";
 export type ActiveView = "review" | "findings" | "record";
+export type ReviewSurface = "document" | "email";
 
 export interface CuratedScenario {
   id: string;
@@ -15,6 +16,48 @@ export interface CuratedScenario {
   summary: string;
   statutory_focus: string[];
   sample_text: string;
+}
+
+export interface EmailPreSendScenario {
+  id: string;
+  title: string;
+  gate: "privilege" | "binding";
+  gate_label: string;
+  expected_verdict: VerdictType;
+  expected_label: string;
+  summary: string;
+  to: string[];
+  cc: string[];
+  subject: string;
+  attachment_names: string[];
+  body: string;
+  statutory_focus: string[];
+}
+
+export interface EmailContextPayload {
+  to: string[];
+  cc: string[];
+  subject: string;
+  attachment_names: string[];
+  internal_domains: string[];
+}
+
+export interface EmailPreSendSummary {
+  verdict: "ALLOW" | "REVIEW_RECIPIENT" | "HOLD" | "BLOCK";
+  verdict_label: string;
+  recommended_gate: "privilege" | "binding";
+  has_external_recipients: boolean;
+  external_recipient_count: number;
+  internal_recipient_count: number;
+  external_domain_count: number;
+  mixed_internal_external: boolean;
+  subject_has_privilege: boolean;
+  body_has_privilege: boolean;
+  body_has_implied_privilege: boolean;
+  privileged_attachment_count: number;
+  total_attachment_count: number;
+  has_binding_authority_risk: boolean;
+  privilege_categories: string[];
 }
 
 export interface SampleDocument {
@@ -32,7 +75,9 @@ export interface BootPayload {
   version: string;
   nonAdvisoryNotice: string;
   scenarios: CuratedScenario[];
+  emailScenarios?: EmailPreSendScenario[];
   sampleDocument?: SampleDocument;
+  defaultInternalDomains?: string[];
 }
 
 export interface DocSectionMeta {
@@ -148,6 +193,7 @@ export interface PrecheckResponse {
   recommended_action: string;
   doc_intel: DocumentIntelReport;
   citation_report: CitationReport;
+  email_presend?: EmailPreSendSummary | null;
   issues: LawyerIssue[];
   non_advisory_notice: string;
 }
@@ -239,6 +285,7 @@ export interface EvaluateResponse {
   paired_clause_paragraphs: number[];
   doc_intel: DocumentIntelReport;
   citation_report: CitationReport;
+  email_presend?: EmailPreSendSummary | null;
   issues: LawyerIssue[];
   precheck: PrecheckResponse | null;
   repair_trace: RepairTrace | null;
@@ -348,12 +395,40 @@ export interface WordContextLike {
   sync: () => Promise<void>;
 }
 
+export interface OfficeAsyncResultLike<T> {
+  status: string;
+  value: T;
+}
+
+export interface MailboxRecipientLike {
+  emailAddress: string;
+  displayName?: string;
+}
+
+export interface MailboxItemLike {
+  to?: { getAsync: (cb: (res: OfficeAsyncResultLike<MailboxRecipientLike[]>) => void) => void };
+  cc?: { getAsync: (cb: (res: OfficeAsyncResultLike<MailboxRecipientLike[]>) => void) => void };
+  subject?: { getAsync: (cb: (res: OfficeAsyncResultLike<string>) => void) => void };
+  body?: {
+    getAsync: (
+      coercionType: string,
+      cb: (res: OfficeAsyncResultLike<string>) => void,
+    ) => void;
+  };
+  attachments?: Array<{ name?: string }>;
+}
+
 declare global {
   interface Window {
     __WORKBENCH_BOOT__?: BootPayload;
     Office?: {
+      AsyncResultStatus?: { Succeeded: string };
+      CoercionType?: { Text: string };
       context?: {
         host?: string;
+        mailbox?: {
+          item?: MailboxItemLike;
+        };
         requirements?: {
           isSetSupported?: (name: string, minVersion: string) => boolean;
         };

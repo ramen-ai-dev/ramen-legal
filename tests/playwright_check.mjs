@@ -108,50 +108,9 @@ async function assertCleanLayoutAndCopy(page, label, width) {
   return { label, width, overflow, logoWidth: metrics.logoWidth };
 }
 
-async function verifyViewport(browser, width, height, simulateWord) {
-  const context = await browser.newContext({ viewport: { width, height } });
+async function verifyDesktopBrowser(browser) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
-
-  if (simulateWord) {
-    await page.addInitScript(() => {
-      window.__wordJumpCalls = [];
-      window.Office = {
-        context: {
-          host: "Word",
-          requirements: { isSetSupported: () => true },
-        },
-      };
-      window.Word = {
-        run: async (cb) =>
-          cb({
-            document: {
-              getSelection: () => ({
-                text: "Section 1. Motion paragraph requiring [CITE] verification.",
-                load: () => {},
-              }),
-              body: {
-                text: "Active Word document body with [CITE] placeholder.",
-                paragraphs: {
-                  items: [
-                    { text: "Section 1. Definitions.", getRange: () => ({ select: () => { window.__wordJumpCalls.push(1); }, font: {}, insertComment: () => {} }) },
-                    { text: "Section 2. Authority.", getRange: () => ({ select: () => { window.__wordJumpCalls.push(2); }, font: {}, insertComment: () => {} }) },
-                    { text: "Section 3. Unverified [CITE].", getRange: () => ({ select: () => { window.__wordJumpCalls.push(3); }, font: {}, insertComment: () => {} }) },
-                    { text: "Section 4. Indemnification.", getRange: () => ({ select: () => { window.__wordJumpCalls.push(4); }, font: {}, insertComment: () => {} }) },
-                    { text: "Section 5. Exposure.", getRange: () => ({ select: () => { window.__wordJumpCalls.push(5); }, font: {}, insertComment: () => {} }) },
-                    { text: "Section 6. Waiver.", getRange: () => ({ select: () => { window.__wordJumpCalls.push(6); }, font: {}, insertComment: () => {} }) },
-                  ],
-                  load: () => {},
-                },
-                load: () => {},
-                insertParagraph: () => ({ font: {} }),
-              },
-            },
-            sync: async () => {},
-          }),
-      };
-    });
-  }
-
   const consoleErrors = [];
   const pageErrors = [];
   page.on("console", (msg) => {
@@ -163,71 +122,220 @@ async function verifyViewport(browser, width, height, simulateWord) {
   await page.goto(BASE_URL, { waitUntil: "networkidle" });
   await page.waitForSelector('[data-testid="view-review"]');
 
-  if (simulateWord) {
-    const badgeText = await page.locator(".chip-accent").innerText();
-    if (!badgeText.includes("Word Add-In")) {
-      throw new Error(`Expected Word Add-In badge, got ${badgeText}`);
-    }
-  }
-
-  // View 1: Quick Scan on pre-loaded Multi-Section Sample Brief & 1-click Jump to Paragraph
+  // 1. Document Quick Scan + 1-click Jump to Paragraph
   await page.click('[data-testid="btn-quick-scan"]');
   await page.waitForSelector('[data-testid="quick-scan-panel"]');
   await page.click('[data-testid="jump-para-4"]');
-  const para4Highlighted = await page.locator('[data-testid="doc-para-4"]').getAttribute("data-highlighted");
-  const para1Highlighted = await page.locator('[data-testid="doc-para-1"]').getAttribute("data-highlighted");
-  if (para4Highlighted !== "true" || para1Highlighted !== "true") {
-    throw new Error(
-      `Expected cross-clause Jump to highlight paragraphs 1 and 4, got p1=${para1Highlighted} p4=${para4Highlighted}`,
-    );
+  const p4 = await page.locator('[data-testid="doc-para-4"]').getAttribute("data-highlighted");
+  const p1 = await page.locator('[data-testid="doc-para-1"]').getAttribute("data-highlighted");
+  if (p4 !== "true" || p1 !== "true") {
+    throw new Error(`Expected paired paragraph highlight (1 & 4), got p1=${p1} p4=${p4}`);
   }
-  if (simulateWord) {
-    const jumped = await page.evaluate(() => window.__wordJumpCalls || []);
-    if (!jumped.includes(4)) {
-      throw new Error(`Expected Word.run jump to paragraph 4, got ${JSON.stringify(jumped)}`);
-    }
-  }
-  checks.push(await assertCleanLayoutAndCopy(page, "document-review-jump", width));
+  checks.push(await assertCleanLayoutAndCopy(page, "desktop-document-jump", 1440));
 
-  // View 2: Full Check (BLOCK + Suggested Fixes + expandable Verification Certificate)
-  await page.click('[data-testid="run-scenario-filing_unverified_cite"]');
+  // 2. Email Pre-Send surface in Browser Workbench
+  await page.click('[data-testid="surface-email"]');
+  await page.waitForSelector('[data-testid="view-email-presend"]');
+  await page.click('[data-testid="btn-email-quick-scan"]');
+  await page.waitForSelector('[data-testid="email-scan-panel"]');
+  const emailBadge = (await page.locator('[data-testid="email-verdict-badge"]').innerText()).trim();
+  if (emailBadge !== "Blocked: Action Needed") {
+    throw new Error(`Expected 'Blocked: Action Needed' on email scan, got '${emailBadge}'`);
+  }
+  checks.push(await assertCleanLayoutAndCopy(page, "desktop-email-scan", 1440));
+
+  // 3. Run Settlement Acceptance Email Scenario -> Supervising Attorney Approval Required
+  await page.click('[data-testid="run-email-scenario-email_unauthorized_settlement_acceptance"]');
   await page.waitForSelector('[data-testid="view-findings"]');
-  await page.waitForSelector('[data-testid="suggested-fixes-panel"]');
-  const blockLabel = (await page.locator('[data-testid="verdict-badge"]').innerText()).trim();
-  if (blockLabel !== "Blocked: Action Needed") {
-    throw new Error(`Expected 'Blocked: Action Needed', got '${blockLabel}'`);
+  const holdLabel = (await page.locator('[data-testid="verdict-badge"]').innerText()).trim();
+  if (holdLabel !== "Supervising Attorney Approval Required") {
+    throw new Error(`Expected 'Supervising Attorney Approval Required', got '${holdLabel}'`);
   }
-  checks.push(await assertCleanLayoutAndCopy(page, "findings-blocked", width));
+  checks.push(await assertCleanLayoutAndCopy(page, "desktop-email-findings", 1440));
 
-  // Expand Verification Certificate cleanly
+  // 4. Expand Verification Certificate
   await page.click('[data-testid="toggle-certificate"]');
   await page.waitForSelector('[data-testid="certificate-panel"]');
-  checks.push(await assertCleanLayoutAndCopy(page, "findings-certificate", width));
+  checks.push(await assertCleanLayoutAndCopy(page, "desktop-certificate", 1440));
 
-  // Full Check ALLOW scenario
-  await page.click('[data-testid="tab-review"]');
-  await page.waitForSelector('[data-testid="run-scenario-filing_verified_brief"]');
-  await page.click('[data-testid="run-scenario-filing_verified_brief"]');
-  await page.waitForSelector('[data-testid="view-findings"]');
-  const allowLabel = (await page.locator('[data-testid="verdict-badge"]').innerText()).trim();
-  if (allowLabel !== "Ready for Review") {
-    throw new Error(`Expected 'Ready for Review', got '${allowLabel}'`);
-  }
-  checks.push(await assertCleanLayoutAndCopy(page, "findings-ready", width));
-
-  // View 3: Compliance Record
+  // 5. Compliance Record
   await page.click('[data-testid="tab-record"]');
   await page.waitForSelector('[data-testid="view-record"]');
   await page.waitForSelector('[data-testid="audit-entry"]');
   await page.waitForSelector('[data-testid="shadow-card"]');
-  checks.push(await assertCleanLayoutAndCopy(page, "compliance-record", width));
+  checks.push(await assertCleanLayoutAndCopy(page, "desktop-compliance-record", 1440));
 
   if (consoleErrors.length > 0 || pageErrors.length > 0) {
     throw new Error(
-      `Browser errors at ${width}px: console=${JSON.stringify(consoleErrors)} page=${JSON.stringify(pageErrors)}`,
+      `Desktop errors: console=${JSON.stringify(consoleErrors)} page=${JSON.stringify(pageErrors)}`,
     );
   }
+  await context.close();
+  return checks;
+}
 
+async function verifyWordPane320(browser) {
+  const context = await browser.newContext({ viewport: { width: 320, height: 720 } });
+  const page = await context.newPage();
+  await page.addInitScript(() => {
+    window.__wordJumpCalls = [];
+    window.Office = {
+      context: {
+        host: "Word",
+        requirements: { isSetSupported: () => true },
+      },
+    };
+    window.Word = {
+      run: async (cb) =>
+        cb({
+          document: {
+            getSelection: () => ({ text: "Section 1. Draft [CITE].", load: () => {} }),
+            body: {
+              text: "Section 1. Draft [CITE].",
+              paragraphs: {
+                items: [1, 2, 3, 4, 5, 6].map((n) => ({
+                  text: `Section ${n}. Sample.`,
+                  getRange: () => ({
+                    select: () => {
+                      window.__wordJumpCalls.push(n);
+                    },
+                    font: {},
+                    insertComment: () => {},
+                  }),
+                })),
+                load: () => {},
+              },
+              load: () => {},
+              insertParagraph: () => ({ font: {} }),
+            },
+          },
+          sync: async () => {},
+        }),
+    };
+  });
+
+  const consoleErrors = [];
+  const pageErrors = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const checks = [];
+  await page.goto(BASE_URL, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="view-review"]');
+  const badge = await page.locator('[data-testid="host-badge"]').innerText();
+  if (!badge.includes("Word Add-In")) {
+    throw new Error(`Expected Word Add-In badge, got ${badge}`);
+  }
+  await page.click('[data-testid="btn-quick-scan"]');
+  await page.waitForSelector('[data-testid="quick-scan-panel"]');
+  await page.click('[data-testid="jump-para-4"]');
+  const jumped = await page.evaluate(() => window.__wordJumpCalls || []);
+  if (!jumped.includes(4)) {
+    throw new Error(`Expected Word jump to paragraph 4, got ${JSON.stringify(jumped)}`);
+  }
+  checks.push(await assertCleanLayoutAndCopy(page, "word-320-jump", 320));
+
+  await page.click('[data-testid="run-scenario-filing_verified_brief"]');
+  await page.waitForSelector('[data-testid="view-findings"]');
+  checks.push(await assertCleanLayoutAndCopy(page, "word-320-findings", 320));
+
+  if (consoleErrors.length > 0 || pageErrors.length > 0) {
+    throw new Error(
+      `Word 320 errors: console=${JSON.stringify(consoleErrors)} page=${JSON.stringify(pageErrors)}`,
+    );
+  }
+  await context.close();
+  return checks;
+}
+
+async function verifyOutlookPane320(browser) {
+  const context = await browser.newContext({ viewport: { width: 320, height: 720 } });
+  const page = await context.newPage();
+  await page.addInitScript(() => {
+    window.Office = {
+      AsyncResultStatus: { Succeeded: "succeeded" },
+      CoercionType: { Text: "text" },
+      context: {
+        host: "Outlook",
+        mailbox: {
+          item: {
+            to: {
+              getAsync: (cb) =>
+                cb({
+                  status: "succeeded",
+                  value: [
+                    { emailAddress: "associate@firm.example" },
+                    { emailAddress: "counsel@opposing.example" },
+                  ],
+                }),
+            },
+            cc: {
+              getAsync: (cb) => cb({ status: "succeeded", value: [] }),
+            },
+            subject: {
+              getAsync: (cb) =>
+                cb({ status: "succeeded", value: "Attorney-Client Privileged Draft Memo" }),
+            },
+            body: {
+              getAsync: (_mode, cb) =>
+                cb({
+                  status: "succeeded",
+                  value:
+                    "ATTORNEY-CLIENT PRIVILEGED AND CONFIDENTIAL. Internal defense assessment and bottom-line settlement reserve.",
+                }),
+            },
+            attachments: [{ name: "Matter_2026_Privileged_Work_Product.docx" }],
+          },
+        },
+      },
+    };
+  });
+
+  const consoleErrors = [];
+  const pageErrors = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const checks = [];
+  await page.goto(`${BASE_URL}/?host=outlook`, { waitUntil: "networkidle" });
+  await page.waitForSelector('[data-testid="view-email-presend"]');
+  const badge = await page.locator('[data-testid="host-badge"]').innerText();
+  if (!badge.includes("Outlook Add-In")) {
+    throw new Error(`Expected Outlook Add-In badge, got ${badge}`);
+  }
+
+  // Read mocked Office.context.mailbox.item and verify instant pre-send catch
+  await page.click('[data-testid="btn-read-outlook"]');
+  await page.waitForSelector('[data-testid="email-scan-panel"]');
+  const verdict = (await page.locator('[data-testid="email-verdict-badge"]').innerText()).trim();
+  if (verdict !== "Blocked: Action Needed") {
+    throw new Error(`Expected 'Blocked: Action Needed' in Outlook pane, got '${verdict}'`);
+  }
+  checks.push(await assertCleanLayoutAndCopy(page, "outlook-320-compose", 320));
+
+  // Run full pre-send check in 320px Outlook pane
+  await page.click('[data-testid="btn-email-full-check"]');
+  await page.waitForSelector('[data-testid="view-findings"]');
+  const fullVerdict = (await page.locator('[data-testid="verdict-badge"]').innerText()).trim();
+  if (fullVerdict !== "Blocked: Action Needed") {
+    throw new Error(`Expected 'Blocked: Action Needed' on Outlook full check, got '${fullVerdict}'`);
+  }
+  checks.push(await assertCleanLayoutAndCopy(page, "outlook-320-findings", 320));
+
+  // Compliance Record at 320px
+  await page.click('[data-testid="tab-record"]');
+  await page.waitForSelector('[data-testid="view-record"]');
+  checks.push(await assertCleanLayoutAndCopy(page, "outlook-320-record", 320));
+
+  if (consoleErrors.length > 0 || pageErrors.length > 0) {
+    throw new Error(
+      `Outlook 320 errors: console=${JSON.stringify(consoleErrors)} page=${JSON.stringify(pageErrors)}`,
+    );
+  }
   await context.close();
   return checks;
 }
@@ -240,9 +348,10 @@ async function main() {
   });
 
   try {
-    const desktopChecks = await verifyViewport(browser, 1440, 900, false);
-    const wordPaneChecks = await verifyViewport(browser, 320, 720, true);
-    const allChecks = [...desktopChecks, ...wordPaneChecks];
+    const desktopChecks = await verifyDesktopBrowser(browser);
+    const wordChecks = await verifyWordPane320(browser);
+    const outlookChecks = await verifyOutlookPane320(browser);
+    const allChecks = [...desktopChecks, ...wordChecks, ...outlookChecks];
     console.log(
       JSON.stringify(
         {

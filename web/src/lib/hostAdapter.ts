@@ -1,15 +1,100 @@
-import type { EvaluateResponse, HostKind } from "../types/workbench";
+import type { EvaluateResponse, HostKind, MailboxRecipientLike } from "../types/workbench";
 
 export function detectHost(): HostKind {
+  if (typeof window === "undefined") {
+    return "browser";
+  }
   if (
-    typeof window !== "undefined" &&
-    typeof window.Office !== "undefined" &&
+    window.Office?.context?.host === "Outlook" ||
+    Boolean(window.Office?.context?.mailbox?.item)
+  ) {
+    return "outlook";
+  }
+  if (
     window.Office?.context?.host === "Word" &&
     typeof window.Word?.run === "function"
   ) {
     return "word";
   }
   return "browser";
+}
+
+export interface OutlookDraftData {
+  to: string[];
+  cc: string[];
+  subject: string;
+  body: string;
+  attachmentNames: string[];
+  source: string;
+}
+
+function getOfficeAsync<T>(
+  runner: (cb: (res: { status: string; value: T }) => void) => void,
+  fallback: T,
+): Promise<T> {
+  return new Promise((resolve) => {
+    try {
+      const okStatus = window.Office?.AsyncResultStatus?.Succeeded ?? "succeeded";
+      runner((res) => {
+        if (res && (res.status === okStatus || String(res.status).toLowerCase() === "succeeded")) {
+          resolve(res.value);
+        } else {
+          resolve(fallback);
+        }
+      });
+    } catch {
+      resolve(fallback);
+    }
+  });
+}
+
+export async function readOutlookComposeDraft(
+  fallback: Omit<OutlookDraftData, "source">,
+): Promise<OutlookDraftData> {
+  const item = typeof window !== "undefined" ? window.Office?.context?.mailbox?.item : undefined;
+  if (detectHost() === "outlook" && item) {
+    const [toRaw, ccRaw, subject, body] = await Promise.all([
+      item.to
+        ? getOfficeAsync<MailboxRecipientLike[]>((cb) => item.to!.getAsync(cb), [])
+        : Promise.resolve([]),
+      item.cc
+        ? getOfficeAsync<MailboxRecipientLike[]>((cb) => item.cc!.getAsync(cb), [])
+        : Promise.resolve([]),
+      item.subject
+        ? getOfficeAsync<string>((cb) => item.subject!.getAsync(cb), "")
+        : Promise.resolve(""),
+      item.body
+        ? getOfficeAsync<string>(
+            (cb) => item.body!.getAsync(window.Office?.CoercionType?.Text ?? "text", cb),
+            "",
+          )
+        : Promise.resolve(""),
+    ]);
+
+    const to = (toRaw || [])
+      .map((r) => (typeof r === "string" ? r : r.emailAddress))
+      .filter((v): v is string => Boolean(v && v.trim()));
+    const cc = (ccRaw || [])
+      .map((r) => (typeof r === "string" ? r : r.emailAddress))
+      .filter((v): v is string => Boolean(v && v.trim()));
+    const attachmentNames = (item.attachments || [])
+      .map((a) => (a && a.name ? a.name.trim() : ""))
+      .filter(Boolean);
+
+    return {
+      to,
+      cc,
+      subject: (subject || "").trim(),
+      body: (body || "").trim(),
+      attachmentNames,
+      source: "Outlook draft",
+    };
+  }
+
+  return {
+    ...fallback,
+    source: "Email draft editor",
+  };
 }
 
 export async function readHostDocumentText(
@@ -112,13 +197,14 @@ export async function insertOrCopyComplianceStamp(stamp: string): Promise<string
 
 export function downloadComplianceDossier(evaluation: EvaluateResponse): void {
   const dossier = {
-    schema: "ramen-legal.compliance-dossier/2",
+    schema: "ramen-legal.compliance-dossier/3",
     generated_at_utc: new Date().toISOString(),
     non_advisory_notice: evaluation.non_advisory_notice,
     request_id: evaluation.request_id,
     verdict: evaluation.verdict_label,
     document_status: evaluation.document_status,
     statutory_anchors: evaluation.statutory_anchors,
+    email_presend: evaluation.email_presend ?? null,
     issues: evaluation.issues,
     citation_report: evaluation.citation_report,
     receipt_id: evaluation.receipt_id,

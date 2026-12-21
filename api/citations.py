@@ -1,12 +1,18 @@
-"""Automatic keyless citation extraction and opt-in three-valued verification.
+"""Automatic citation extraction and opt-in three-valued verification.
 
 Extracts case citations (volume reporter page), U.S.C., C.F.R., and unresolved placeholders
-locally, with optional live verification against keyless CourtListener REST v4 citation-lookup
-and eCFR API v1. Always emits strict three-valued verdicts: Verified, Not Found, or Unverified.
+locally, with optional live verification against:
+  - CourtListener REST v4 citation-lookup (optional process-env COURTLISTENER_API_TOKEN)
+  - GovInfo API U.S. Code search (optional process-env GOVINFO_API_KEY)
+  - eCFR API v1 (keyless)
+
+Zero .env auto-loading, zero token logging, and zero token echoing in API responses.
+Always emits strict three-valued verdicts: Verified, Not Found, or Unverified.
 """
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -20,6 +26,7 @@ CitationVerdict = Literal["Verified", "Not Found", "Unverified"]
 CitationKind = Literal["case", "usc", "cfr", "placeholder"]
 
 COURTLISTENER_LOOKUP_URL = "https://www.courtlistener.com/api/rest/v4/citation-lookup/"
+GOVINFO_SEARCH_URL = "https://api.govinfo.gov/search"
 ECFR_TITLES_URL = "https://www.ecfr.gov/api/versioner/v1/titles.json"
 ECFR_ANCESTRY_TEMPLATE = "https://www.ecfr.gov/api/versioner/v1/ancestry/{date}/title-{title}.json"
 CITATION_DISCLAIMER = (
@@ -41,7 +48,13 @@ _PLACEHOLDER_RE = re.compile(
     r"\b(?:TBD_CITE|CITE_TBD|INSERT_CITATION_HERE)\b)"
 )
 
-_USER_AGENT = "ramen-legal-workbench/0.2 (non-advisory citation existence check)"
+_USER_AGENT = "ramen-legal-workbench/0.3 (non-advisory citation existence check)"
+
+
+def _process_env_token(name: str) -> str | None:
+    """Read an optional API token strictly from process environment (never .env files)."""
+    raw = os.environ.get(name, "").strip()
+    return raw or None
 
 
 @dataclass(frozen=True)
@@ -163,13 +176,19 @@ def extract_citations(
 def _lookup_courtlistener(
     citation: ExtractedCitation,
     client: httpx.Client,
+    *,
+    api_token: str | None = None,
 ) -> CitationCheckResult:
-    """Query keyless CourtListener REST v4 citation-lookup with graceful degradation."""
+    """Query CourtListener REST v4 citation-lookup with optional Authorization Token header."""
+    headers: dict[str, str] = {"User-Agent": _USER_AGENT, "Accept": "application/json"}
+    if api_token:
+        headers["Authorization"] = f"Token {api_token}"
+
     try:
         resp = client.post(
             COURTLISTENER_LOOKUP_URL,
             data={"text": citation.citation},
-            headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
+            headers=headers,
         )
     except httpx.HTTPError:
         return CitationCheckResult(
@@ -179,7 +198,7 @@ def _lookup_courtlistener(
             paragraph_index=citation.paragraph_index,
             section_ref=citation.section_ref,
             source="CourtListener REST v4",
-            detail="Citation service unreachable; verify manually against official reporter.",
+            detail="Citation service unreachable; verify manually against an official reporter.",
         )
 
     if resp.status_code in (401, 403):
@@ -190,7 +209,10 @@ def _lookup_courtlistener(
             paragraph_index=citation.paragraph_index,
             section_ref=citation.section_ref,
             source="CourtListener REST v4",
-            detail="CourtListener requires authentication for live case lookup; verify manually against an official reporter.",
+            detail=(
+                "CourtListener rejected credentials or requires an API token; "
+                "verify manually against an official reporter."
+            ),
         )
 
     if resp.status_code == 429 or resp.status_code >= 500:
@@ -247,7 +269,11 @@ def _lookup_courtlistener(
         cluster = clusters[0] if isinstance(clusters[0], dict) else {}
         case_name = str(cluster.get("caseName") or cluster.get("case_name") or "Published opinion").strip()
         abs_url = cluster.get("absolute_url")
-        full_url = f"https://www.courtlistener.com{abs_url}" if isinstance(abs_url, str) and abs_url.startswith("/") else None
+        full_url = (
+            f"https://www.courtlistener.com{abs_url}"
+            if isinstance(abs_url, str) and abs_url.startswith("/")
+            else None
+        )
         return CitationCheckResult(
             citation=citation.citation,
             kind=citation.kind,
@@ -278,6 +304,146 @@ def _lookup_courtlistener(
         section_ref=citation.section_ref,
         source="CourtListener REST v4",
         detail="Lookup returned an ambiguous status; verify manually.",
+    )
+
+
+def _lookup_govinfo_usc(
+    citation: ExtractedCitation,
+    client: httpx.Client,
+    *,
+    api_key: str | None = None,
+) -> CitationCheckResult:
+    """Verify a U.S.C. section via GovInfo API using optional process-env GOVINFO_API_KEY."""
+    if not api_key:
+        return CitationCheckResult(
+            citation=citation.citation,
+            kind=citation.kind,
+            status="Unverified",
+            paragraph_index=citation.paragraph_index,
+            section_ref=citation.section_ref,
+            source="Manual Statutory Review",
+            detail=(
+                "Federal statute extracted; confirm current statutory text in the official U.S. Code "
+                "(or configure GOVINFO_API_KEY for live lookup)."
+            ),
+        )
+
+    if not citation.title or not citation.section:
+        return CitationCheckResult(
+            citation=citation.citation,
+            kind=citation.kind,
+            status="Unverified",
+            paragraph_index=citation.paragraph_index,
+            section_ref=citation.section_ref,
+            source="GovInfo U.S. Code API",
+            detail="Could not parse U.S.C. title and section cleanly; verify manually.",
+        )
+
+    base_section = citation.section.split("(", 1)[0].strip()
+    query = f'collection:USCODE title:{citation.title} "{citation.title} U.S.C. {base_section}"'
+
+    try:
+        resp = client.post(
+            GOVINFO_SEARCH_URL,
+            json={"query": query, "pageSize": 5, "offsetMark": "*"},
+            headers={
+                "User-Agent": _USER_AGENT,
+                "Accept": "application/json",
+                "X-Api-Key": api_key,
+            },
+        )
+    except httpx.HTTPError:
+        return CitationCheckResult(
+            citation=citation.citation,
+            kind=citation.kind,
+            status="Unverified",
+            paragraph_index=citation.paragraph_index,
+            section_ref=citation.section_ref,
+            source="GovInfo U.S. Code API",
+            detail="GovInfo lookup unreachable; confirm statutory text manually.",
+        )
+
+    if resp.status_code in (401, 403, 429) or resp.status_code >= 500:
+        return CitationCheckResult(
+            citation=citation.citation,
+            kind=citation.kind,
+            status="Unverified",
+            paragraph_index=citation.paragraph_index,
+            section_ref=citation.section_ref,
+            source="GovInfo U.S. Code API",
+            detail=f"GovInfo lookup unavailable (HTTP {resp.status_code}); verify manually.",
+        )
+
+    if resp.status_code == 404:
+        return CitationCheckResult(
+            citation=citation.citation,
+            kind=citation.kind,
+            status="Not Found",
+            paragraph_index=citation.paragraph_index,
+            section_ref=citation.section_ref,
+            source="GovInfo U.S. Code API",
+            detail=f"Section {base_section} not found in Title {citation.title} U.S.C.",
+        )
+
+    try:
+        payload = resp.json()
+    except ValueError:
+        return CitationCheckResult(
+            citation=citation.citation,
+            kind=citation.kind,
+            status="Unverified",
+            paragraph_index=citation.paragraph_index,
+            section_ref=citation.section_ref,
+            source="GovInfo U.S. Code API",
+            detail="Unexpected response format from GovInfo; verify manually.",
+        )
+
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if isinstance(results, list):
+        sec_token = f"-sec{base_section.lower()}"
+        title_token = f"-title{citation.title.lower()}"
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            granule_id = str(item.get("granuleId") or "")
+            package_id = str(item.get("packageId") or "")
+            title_text = str(item.get("title") or "").strip().rstrip(".")
+            gid_low = granule_id.lower()
+            pid_low = package_id.lower()
+            if (
+                gid_low.startswith("uscode-")
+                and title_token in gid_low
+                and (gid_low.endswith(sec_token) or f"{sec_token}-" in gid_low)
+            ) or (
+                pid_low.startswith("uscode-")
+                and title_token in pid_low
+                and f"§ {base_section}" in title_text
+            ):
+                public_url = (
+                    f"https://www.govinfo.gov/app/details/{package_id}/{granule_id}"
+                    if package_id and granule_id
+                    else (f"https://www.govinfo.gov/app/details/{package_id}" if package_id else None)
+                )
+                label = title_text or f"{citation.title} U.S.C. § {base_section}"
+                return CitationCheckResult(
+                    citation=citation.citation,
+                    kind=citation.kind,
+                    status="Verified",
+                    paragraph_index=citation.paragraph_index,
+                    section_ref=citation.section_ref,
+                    source="GovInfo U.S. Code API",
+                    detail=f"Resolved in GovInfo U.S. Code: {label}.",
+                    url=public_url,
+                )
+
+    return CitationCheckResult(
+        citation=citation.citation,
+        kind=citation.kind,
+        status="Not Found",
+        paragraph_index=citation.paragraph_index,
+        section_ref=citation.section_ref,
+        source="GovInfo U.S. Code API",
+        detail=f"Section {base_section} not found in Title {citation.title} U.S.C.",
     )
 
 
@@ -366,7 +532,7 @@ def _lookup_ecfr(
             detail="eCFR lookup timed out or failed; verify manually.",
         )
 
-    if resp.status_code in (429,) or resp.status_code >= 500:
+    if resp.status_code == 429 or resp.status_code >= 500:
         return CitationCheckResult(
             citation=citation.citation,
             kind=citation.kind,
@@ -451,7 +617,13 @@ def verify_citations(
             "citations": [],
         }
 
-    needs_client = allow_live_lookup and any(c.kind in ("case", "cfr") for c in extracted)
+    cl_token = _process_env_token("COURTLISTENER_API_TOKEN") if allow_live_lookup else None
+    govinfo_key = _process_env_token("GOVINFO_API_KEY") if allow_live_lookup else None
+
+    needs_client = allow_live_lookup and any(
+        c.kind in ("case", "cfr") or (c.kind == "usc" and govinfo_key is not None)
+        for c in extracted
+    )
     owns_client = needs_client and http_client is None
     client = (
         http_client
@@ -476,7 +648,7 @@ def verify_citations(
                         detail="Unresolved citation placeholder must be replaced with a verified authority.",
                     )
                 )
-            elif cit.kind == "usc":
+            elif not allow_live_lookup:
                 results.append(
                     CitationCheckResult(
                         citation=cit.citation,
@@ -484,11 +656,20 @@ def verify_citations(
                         status="Unverified",
                         paragraph_index=cit.paragraph_index,
                         section_ref=cit.section_ref,
-                        source="Manual Statutory Review",
-                        detail="Federal statute extracted; confirm current statutory text in the official U.S. Code.",
+                        source="Manual Statutory Review" if cit.kind == "usc" else "Offline Check",
+                        detail=(
+                            "Federal statute extracted; confirm current statutory text in the official U.S. Code."
+                            if cit.kind == "usc"
+                            else "Enable online citation lookup or confirm manually against an official source."
+                        ),
                     )
                 )
-            elif not allow_live_lookup or client is None:
+            elif cit.kind == "usc":
+                if govinfo_key and client is not None:
+                    results.append(_lookup_govinfo_usc(cit, client, api_key=govinfo_key))
+                else:
+                    results.append(_lookup_govinfo_usc(cit, client or httpx.Client(), api_key=None))
+            elif client is None:
                 results.append(
                     CitationCheckResult(
                         citation=cit.citation,
@@ -497,11 +678,11 @@ def verify_citations(
                         paragraph_index=cit.paragraph_index,
                         section_ref=cit.section_ref,
                         source="Offline Check",
-                        detail="Enable online citation lookup or confirm manually against an official source.",
+                        detail="Citation verification client unavailable; confirm manually.",
                     )
                 )
             elif cit.kind == "case":
-                results.append(_lookup_courtlistener(cit, client))
+                results.append(_lookup_courtlistener(cit, client, api_token=cl_token))
             elif cit.kind == "cfr":
                 if not ecfr_fetched:
                     ecfr_dates = _fetch_ecfr_title_dates(client)

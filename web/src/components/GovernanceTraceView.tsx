@@ -50,18 +50,28 @@ export function GovernanceTraceView({
     setStampFeedback(msg);
   };
 
+  const isEmailCheck = Boolean(evaluation.email_presend);
+
   const verdictQuestionAnswer =
     evaluation.verdict === "BLOCK"
-      ? "Do not file or send until the items below are resolved."
+      ? isEmailCheck
+        ? "Do not send this email until the confidentiality or recipient issues below are resolved."
+        : "Do not file or send until the items below are resolved."
       : evaluation.verdict === "HOLD"
-        ? "Supervising attorney or client approval is required before proceeding."
-        : "No blocking compliance issues were found; attorney review still applies.";
+        ? evaluation.verdict_label === "Review Recipient"
+          ? "Mixed internal and external recipients detected; verify every recipient before sending."
+          : "Supervising attorney or client approval is required before proceeding."
+        : isEmailCheck
+          ? "No blocking pre-send issues were found; verify recipients and proceed when ready."
+          : "No blocking compliance issues were found; attorney review still applies.";
 
   return (
     <div className="split-grid" data-testid="view-findings">
       <section className="panel" aria-label="Pre-filing decision and findings">
         <div className={`decision-callout verdict-${evaluation.verdict}`}>
-          <p className="decision-question">Is this safe to file or send?</p>
+          <p className="decision-question">
+            {isEmailCheck ? "Is this email safe to send?" : "Is this safe to file or send?"}
+          </p>
           <div className="audit-row-top" style={{ marginBottom: 4 }}>
             <h2 className="decision-headline" data-testid="verdict-badge">
               {evaluation.verdict_label}
@@ -74,6 +84,29 @@ export function GovernanceTraceView({
             {verdictQuestionAnswer}
           </p>
         </div>
+
+        {evaluation.email_presend && (
+          <div className="metric-row" style={{ marginBottom: 12 }}>
+            <div className="metric-box">
+              <span className="metric-label">External Recipients</span>
+              <span className="metric-value">
+                {evaluation.email_presend.external_recipient_count}
+              </span>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">Internal Recipients</span>
+              <span className="metric-value">
+                {evaluation.email_presend.internal_recipient_count}
+              </span>
+            </div>
+            <div className="metric-box">
+              <span className="metric-label">Flagged Attachments</span>
+              <span className="metric-value">
+                {evaluation.email_presend.privileged_attachment_count}
+              </span>
+            </div>
+          </div>
+        )}
 
         <div className="light-well" style={{ marginTop: 0 }}>
           <h3 className="well-title">Applicable Rules &amp; Standards</h3>

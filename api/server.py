@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from api import __version__
+from api.email_presend import get_configured_internal_domains
 from api.engine import LegalWorkbenchService, NON_ADVISORY_NOTICE
 from api.routes import build_workbench_router
 from api.scenarios import MULTI_SECTION_DEMO_DOCUMENT
@@ -36,6 +37,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_WEB_DIST = REPO_ROOT / "web" / "dist"
 DEFAULT_WEB_PUBLIC = REPO_ROOT / "web" / "public"
 DEFAULT_WORD_ASSETS = REPO_ROOT / "word-addin" / "assets"
+DEFAULT_OUTLOOK_DIR = REPO_ROOT / "outlook-addin"
 DEFAULT_DATA_DIR = REPO_ROOT / "out" / "workbench_state"
 
 
@@ -82,6 +84,12 @@ def create_app(
             StaticFiles(directory=str(DEFAULT_WORD_ASSETS)),
             name="word-addin-assets",
         )
+    if DEFAULT_OUTLOOK_DIR.is_dir():
+        app.mount(
+            "/outlook-addin",
+            StaticFiles(directory=str(DEFAULT_OUTLOOK_DIR)),
+            name="outlook-addin",
+        )
 
     boot_data = {
         "token": token,
@@ -90,7 +98,9 @@ def create_app(
         "version": __version__,
         "nonAdvisoryNotice": NON_ADVISORY_NOTICE,
         "scenarios": service.public_scenarios(),
+        "emailScenarios": service.public_email_scenarios(),
         "sampleDocument": MULTI_SECTION_DEMO_DOCUMENT,
+        "defaultInternalDomains": list(get_configured_internal_domains()),
     }
 
     @app.get("/ramen-logo.png")

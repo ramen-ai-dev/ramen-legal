@@ -11,6 +11,16 @@ from pydantic import BaseModel, ConfigDict, Field
 from api.engine import LegalWorkbenchService
 
 
+class EmailContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    to: list[str] = Field(default_factory=list, max_length=64)
+    cc: list[str] = Field(default_factory=list, max_length=64)
+    subject: str = Field(default="", max_length=512)
+    attachment_names: list[str] = Field(default_factory=list, max_length=32)
+    internal_domains: list[str] = Field(default_factory=list, max_length=32)
+
+
 class PrecheckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -18,6 +28,7 @@ class PrecheckRequest(BaseModel):
     fields: dict[str, Any] | None = None
     known_confidential_terms: list[str] = Field(default_factory=list, max_length=32)
     verify_citations: bool = False
+    email_context: EmailContext | None = None
 
 
 class EvaluateRequest(BaseModel):
@@ -31,6 +42,7 @@ class EvaluateRequest(BaseModel):
     has_client_authority: bool = False
     include_repair_trace: bool = False
     verify_citations: bool = False
+    email_context: EmailContext | None = None
 
 
 def build_workbench_router(service: LegalWorkbenchService) -> APIRouter:
@@ -44,6 +56,7 @@ def build_workbench_router(service: LegalWorkbenchService) -> APIRouter:
             fields=body.fields,
             known_confidential_terms=body.known_confidential_terms,
             verify_citations_live=body.verify_citations,
+            email_context=body.email_context.model_dump() if body.email_context else None,
         )
 
     @router.post("/evaluate")
@@ -58,6 +71,7 @@ def build_workbench_router(service: LegalWorkbenchService) -> APIRouter:
                 has_client_authority=body.has_client_authority,
                 include_repair_trace=body.include_repair_trace,
                 verify_citations_live=body.verify_citations,
+                email_context=body.email_context.model_dump() if body.email_context else None,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None

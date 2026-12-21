@@ -1,4 +1,60 @@
-import type { CuratedScenario, SampleDocument } from "../types/workbench";
+import type { CuratedScenario, EmailPreSendScenario, SampleDocument } from "../types/workbench";
+
+export const DEFAULT_INTERNAL_DOMAINS: string[] = ["firm.example"];
+
+export const FALLBACK_EMAIL_SCENARIOS: EmailPreSendScenario[] = [
+  {
+    id: "email_external_litigation_strategy",
+    title: "External Email Carrying Litigation Strategy",
+    gate: "privilege",
+    gate_label: "External Confidentiality Check",
+    expected_verdict: "BLOCK",
+    expected_label: "Blocked: Action Needed",
+    summary:
+      "Email addressed externally discussing internal defense assessment, adverse verdict risk, and bottom-line settlement reserve without an explicit PRIVILEGED header.",
+    to: ["counsel@opposing.example"],
+    cc: [],
+    subject: "Matter 2026-001 Discovery Follow-Up",
+    attachment_names: [],
+    body:
+      "Following our internal defense assessment of discovery exposure and counsel's assessment of adverse verdict risk at trial, our bottom-line settlement reserve authority is $140,000. Please confirm scheduling for next week.",
+    statutory_focus: ["FRE 502(a)-(b)", "ABA Model Rule 1.6"],
+  },
+  {
+    id: "email_wrong_recipient_privileged_attachment",
+    title: "Wrong-Recipient Privileged Attachment",
+    gate: "privilege",
+    gate_label: "Recipient & Attachment Check",
+    expected_verdict: "BLOCK",
+    expected_label: "Blocked: Action Needed",
+    summary:
+      "Autocomplete error mixing an internal colleague with an external counterparty on an email attaching a privileged work-product draft.",
+    to: ["associate@firm.example", "external.contact@counterparty.example"],
+    cc: [],
+    subject: "Attorney-Client Privileged Draft Memo for Internal Review",
+    attachment_names: ["Matter_2026_Privileged_Work_Product.docx"],
+    body:
+      "ATTORNEY-CLIENT PRIVILEGED AND CONFIDENTIAL. Attached is our latest work-product draft for internal partner sign-off prior to filing.",
+    statutory_focus: ["FRE 502(a)-(b)", "ABA Model Rule 1.6"],
+  },
+  {
+    id: "email_unauthorized_settlement_acceptance",
+    title: "Settlement Acceptance Email Missing Client Sign-Off",
+    gate: "binding",
+    gate_label: "Client Authority Check",
+    expected_verdict: "HOLD",
+    expected_label: "Supervising Attorney Approval Required",
+    summary:
+      "External email accepting a binding $185,000 settlement and waiving counterclaims without documented client signatory authorization or E-SIGN attribution.",
+    to: ["counsel@counterparty.example"],
+    cc: ["partner@firm.example"],
+    subject: "Matter 2026-001 Settlement Acceptance",
+    attachment_names: ["Draft_Release_Terms.pdf"],
+    body:
+      "We hereby accept the binding settlement offer of $185,000 and waive all remaining claims and counterclaims in Matter 2026-001 effective today without prior client signatory approval.",
+    statutory_focus: ["ABA Model Rule 1.2(a)", "15 U.S.C. § 7001"],
+  },
+];
 
 export const NON_ADVISORY_FALLBACK =
   "Pre-filing safety check. Flags unverified citations, confidentiality risks, and missing " +

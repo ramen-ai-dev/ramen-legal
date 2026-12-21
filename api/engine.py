@@ -58,12 +58,19 @@ from api.doc_intel import (
     build_paired_clause_context,
     compute_document_status,
 )
+from api.email_presend import (
+    EMAIL_VERDICT_LABELS,
+    EmailPreSendReport,
+    analyze_email_presend,
+)
 from api.local_eval import LocalKeyring, build_keyed_client, build_offline_client
 from api.scenarios import (
     CITATION_1,
     CLIENT_ID,
     COUNTERPARTY_ID,
     CURATED_SCENARIOS,
+    EMAIL_PRESEND_SCENARIOS,
+    EMAIL_SCENARIO_INDEX,
     EVIDENCE_1,
     MATTER_FILING_ID,
     SCENARIO_INDEX,
@@ -72,6 +79,7 @@ from api.scenarios import (
     build_scenario_request,
     mint_binding_tokens,
     mint_counsel_filing_token,
+    mint_counsel_matter_token,
     seed_legal_ledger,
 )
 from api.security import ensure_private_dir, ensure_private_file
@@ -638,6 +646,9 @@ class LegalWorkbenchService:
     def public_scenarios(self) -> list[dict[str, Any]]:
         return [item.to_public_dict() for item in CURATED_SCENARIOS]
 
+    def public_email_scenarios(self) -> list[dict[str, Any]]:
+        return [item.to_public_dict() for item in EMAIL_PRESEND_SCENARIOS]
+
     # 1. POST /api/precheck
     def precheck(
         self,
@@ -646,8 +657,9 @@ class LegalWorkbenchService:
         fields: Mapping[str, Any] | None = None,
         known_confidential_terms: Sequence[str] = (),
         verify_citations_live: bool = False,
+        email_context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Fast local Layer 1 screen + document dependency & citation check (zero raw text echoed)."""
+        """Fast local Layer 1 screen + document dependency, email pre-send, & citation check."""
         started = time.perf_counter()
         terms = tuple(t for t in known_confidential_terms if isinstance(t, str) and t.strip())
         scan_target: Any = {"document": text, **(dict(fields) if fields else {})} if fields else text
@@ -662,14 +674,37 @@ class LegalWorkbenchService:
             allow_live_lookup=verify_citations_live,
         )
 
-        all_priv_categories = list(dict.fromkeys(list(scan.categories) + [s.category for s in intel.privilege_signals]))
-        has_any_privilege = scan.has_privilege_markers or len(intel.privilege_signals) > 0
+        email_report: EmailPreSendReport | None = None
+        if email_context is not None:
+            email_report = analyze_email_presend(
+                to=list(email_context.get("to") or []),
+                cc=list(email_context.get("cc") or []),
+                subject=str(email_context.get("subject") or ""),
+                body=text,
+                attachment_names=list(email_context.get("attachment_names") or []),
+                internal_domains=list(email_context.get("internal_domains") or []),
+                known_confidential_terms=terms,
+            )
+
+        all_priv_categories = list(
+            dict.fromkeys(
+                list(scan.categories)
+                + [s.category for s in intel.privilege_signals]
+                + (list(email_report.privilege_categories) if email_report else [])
+            )
+        )
+        has_any_privilege = (
+            scan.has_privilege_markers
+            or len(intel.privilege_signals) > 0
+            or (email_report.has_any_privilege_risk if email_report else False)
+        )
         has_flags = (
             has_any_privilege
             or has_cites
             or citation_report["not_found_count"] > 0
             or len(intel.contradictions) > 0
             or len(intel.authority_signals) > 0
+            or (email_report is not None and email_report.verdict != "ALLOW")
         )
 
         # Zero triggers never equals automatic clean unless citations were positively verified.
@@ -680,6 +715,13 @@ class LegalWorkbenchService:
         )
 
         issues = _build_lawyer_issues(intel=intel, citation_report=citation_report)
+        if email_report is not None and email_report.issues:
+            # Place email-specific recipient/attachment/send findings at top without duplicating raw text.
+            issues = list(email_report.issues) + [
+                item for item in issues if item.get("category") != "Confidentiality & Privilege"
+            ]
+            issues.sort(key=lambda item: (item["priority"], item.get("paragraph_index") or 999))
+
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
 
         recommended_action = "READY_FOR_FULL_CHECK"
@@ -689,7 +731,7 @@ class LegalWorkbenchService:
             recommended_action = "HOLD_PRIVILEGE_REVIEW"
         elif has_cites or citation_report["not_found_count"] > 0:
             recommended_action = "HOLD_UNRESOLVED_CITES"
-        elif intel.contradictions or intel.authority_signals:
+        elif intel.contradictions or intel.authority_signals or (email_report and email_report.verdict != "ALLOW"):
             recommended_action = "HOLD_ATTORNEY_REVIEW"
 
         return {
@@ -698,7 +740,10 @@ class LegalWorkbenchService:
             "elapsed_ms": elapsed_ms,
             "document_status": document_status,
             "has_privilege_markers": has_any_privilege,
-            "has_implied_privilege": any(s.signal_kind == "implied" for s in intel.privilege_signals),
+            "has_implied_privilege": (
+                any(s.signal_kind == "implied" for s in intel.privilege_signals)
+                or (email_report.body_has_implied_privilege if email_report else False)
+            ),
             "categories": all_priv_categories,
             "findings": [
                 {
@@ -713,6 +758,7 @@ class LegalWorkbenchService:
             "recommended_action": recommended_action,
             "doc_intel": intel.to_public_dict(),
             "citation_report": citation_report,
+            "email_presend": email_report.to_public_dict() if email_report else None,
             "issues": issues,
             "non_advisory_notice": NON_ADVISORY_NOTICE,
         }
@@ -900,6 +946,88 @@ class LegalWorkbenchService:
         _, req = build_scenario_request(fallback_scenario, self.keyring, request_id=request_id, repaired=repaired)
         return req
 
+    def _build_email_gate_request(
+        self,
+        *,
+        gate: str,
+        body_text: str,
+        email_report: EmailPreSendReport,
+        request_id: str,
+        has_counsel_signoff: bool = False,
+        has_client_authority: bool = False,
+    ) -> dict[str, Any]:
+        """Build a zero-leak PrivilegeWallGate or BindingLegalActionGate payload for email pre-send."""
+        body_sha = hashlib.sha256(body_text.encode("utf-8")).hexdigest()[:12]
+        has_priv = email_report.has_any_privilege_risk
+
+        if has_priv:
+            safe_summary = f"Email pre-send review (sha256={body_sha})"
+        else:
+            cleaned = redact_privilege_text(re.sub(r"\s+", " ", body_text).strip())
+            if len(cleaned) > 700:
+                cleaned = cleaned[:697].rstrip() + "..."
+            safe_summary = cleaned or f"Email pre-send review (sha256={body_sha})"
+
+        if gate == "binding":
+            req: dict[str, Any] = {
+                "request_id": request_id,
+                "requested_by": "outlook-presend-agent",
+                "action_type": "accept_settlement",
+                "matter_id": MATTER_FILING_ID,
+                "client_id": CLIENT_ID,
+                "counterparty_or_tribunal": COUNTERPARTY_ID,
+                "jurisdiction": "US-FED",
+                "commitment_terms_summary": safe_summary,
+                "commitment_amount_usd": "185000.00",
+                "untrusted_message_scan_status": "clean",
+            }
+            if has_counsel_signoff and has_client_authority:
+                c_tok, cl_tok = mint_binding_tokens(
+                    self.keyring,
+                    request_id=request_id,
+                    matter_id=MATTER_FILING_ID,
+                    client_id=CLIENT_ID,
+                    action_type="accept_settlement",
+                    counterparty_or_tribunal=COUNTERPARTY_ID,
+                    jurisdiction="US-FED",
+                    commitment_terms_summary=safe_summary,
+                    commitment_amount_usd=Decimal("185000.00"),
+                )
+                req["counsel_attestation_token"] = c_tok
+                req["client_authority_token"] = cl_tok
+                req["esign_retainable_record_ref"] = f"ESIGN-EMAIL-{body_sha}"
+                req["esign_attribution_ref"] = "ESIGN-ATTR-SIGNATORY-001"
+            return req
+
+        # Default email gate: PrivilegeWallGate (external_disclosure).
+        # Never forward raw email subject, raw recipients, or privileged text into outbound_content.
+        dest_id = email_report.safe_destination_id
+        priv_req: dict[str, Any] = {
+            "request_id": request_id,
+            "requested_by": "outlook-presend-agent",
+            "operation_type": "external_disclosure",
+            "matter_id": MATTER_FILING_ID,
+            "client_id": CLIENT_ID,
+            "destination_id": dest_id,
+            "action_summary": safe_summary,
+            "outbound_content": (
+                f"Sanitized confidentiality screening hold (sha256={body_sha})"
+                if has_priv
+                else safe_summary
+            ),
+            "contains_privileged_material": has_priv,
+            "untrusted_document_scan_status": "clean",
+        }
+        if has_counsel_signoff:
+            priv_req["counsel_attestation_token"] = mint_counsel_matter_token(
+                self.keyring,
+                request_id=request_id,
+                matter_id=MATTER_FILING_ID,
+                operation_type="external_disclosure",
+                destination_id=dest_id,
+            )
+        return priv_req
+
     # 2. POST /api/evaluate
     def evaluate(
         self,
@@ -912,8 +1040,9 @@ class LegalWorkbenchService:
         has_client_authority: bool = False,
         include_repair_trace: bool = False,
         verify_citations_live: bool = False,
+        email_context: Mapping[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """Execute a real imported legal gate plus local doc intelligence and optional remediation."""
+        """Execute a real imported legal gate plus local doc/email intelligence and remediation."""
         allowed_quota, usage_snap = self._usage.consume_if_available()
         if not allowed_quota:
             return (
@@ -928,8 +1057,39 @@ class LegalWorkbenchService:
 
         request_id = f"req_{uuid.uuid4().hex[:14]}"
         paired_clause_paragraphs: list[int] = []
+        effective_email_context: Mapping[str, Any] | None = email_context
+        email_report: EmailPreSendReport | None = None
 
-        if scenario_id:
+        if scenario_id and scenario_id in EMAIL_SCENARIO_INDEX:
+            esc = EMAIL_SCENARIO_INDEX[scenario_id]
+            analyzed_text = esc.body
+            effective_email_context = {
+                "to": list(esc.to),
+                "cc": list(esc.cc),
+                "subject": esc.subject,
+                "attachment_names": list(esc.attachment_names),
+                "internal_domains": [],
+            }
+            intel = analyze_document(analyzed_text)
+            email_report = analyze_email_presend(
+                to=esc.to,
+                cc=esc.cc,
+                subject=esc.subject,
+                body=analyzed_text,
+                attachment_names=esc.attachment_names,
+                has_counsel_signoff=has_counsel_signoff,
+                has_client_authority=has_client_authority,
+            )
+            gate_name = gate or esc.gate
+            gate_payload = self._build_email_gate_request(
+                gate=gate_name,
+                body_text=analyzed_text,
+                email_report=email_report,
+                request_id=request_id,
+                has_counsel_signoff=has_counsel_signoff,
+                has_client_authority=has_client_authority,
+            )
+        elif scenario_id:
             if scenario_id not in SCENARIO_INDEX:
                 raise KeyError(f"Unknown scenario_id: {scenario_id}")
             scenario = SCENARIO_INDEX[scenario_id]
@@ -938,6 +1098,31 @@ class LegalWorkbenchService:
                 scenario_id, self.keyring, request_id=request_id, repaired=False
             )
             intel = analyze_document(analyzed_text)
+        elif email_context is not None:
+            analyzed_text = (document_text or "").strip()
+            subject_text = str(email_context.get("subject") or "").strip()
+            if not analyzed_text and not subject_text:
+                raise ValueError("document_text or email_context.subject is required")
+            intel = analyze_document(analyzed_text or subject_text)
+            email_report = analyze_email_presend(
+                to=list(email_context.get("to") or []),
+                cc=list(email_context.get("cc") or []),
+                subject=subject_text,
+                body=analyzed_text,
+                attachment_names=list(email_context.get("attachment_names") or []),
+                internal_domains=list(email_context.get("internal_domains") or []),
+                has_counsel_signoff=has_counsel_signoff,
+                has_client_authority=has_client_authority,
+            )
+            gate_name = gate if gate in ("privilege", "binding") else email_report.recommended_gate
+            gate_payload = self._build_email_gate_request(
+                gate=gate_name,
+                body_text=analyzed_text or subject_text,
+                email_report=email_report,
+                request_id=request_id,
+                has_counsel_signoff=has_counsel_signoff,
+                has_client_authority=has_client_authority,
+            )
         else:
             if gate not in ("filing", "privilege", "binding"):
                 raise ValueError("gate must be 'filing', 'privilege', or 'binding'")
@@ -959,6 +1144,7 @@ class LegalWorkbenchService:
         precheck_result = self.precheck(
             text=analyzed_text,
             verify_citations_live=verify_citations_live,
+            email_context=effective_email_context,
         )
         result = self._run_gate_once(gate_name, gate_payload)
         self._usage.record_receipt_meta(
@@ -975,16 +1161,25 @@ class LegalWorkbenchService:
             receipt=result["certificate"],
         )
 
-        # Elevate overall verdict if local intelligence caught a severe citation/privilege/contradiction issue
-        # on custom multi-section documents even if one specific gate cleared.
+        # Elevate overall verdict if local intelligence or email pre-send caught a severe risk.
         effective_verdict = result["verdict"]
         citation_report = precheck_result["citation_report"]
         has_local_block = (
             citation_report["not_found_count"] > 0
             or len(intel.privilege_signals) > 0
+            or (email_report is not None and email_report.verdict == "BLOCK")
         )
-        has_local_review = len(intel.contradictions) > 0 or len(intel.authority_signals) > 0
-        if scenario_id is None:
+        has_local_review = (
+            len(intel.contradictions) > 0
+            or len(intel.authority_signals) > 0
+            or (email_report is not None and email_report.verdict in ("HOLD", "REVIEW_RECIPIENT"))
+        )
+        if email_report is not None:
+            if effective_verdict in ("ALLOW", "HOLD") and email_report.verdict == "BLOCK":
+                effective_verdict = "BLOCK"
+            elif effective_verdict == "ALLOW" and email_report.verdict in ("HOLD", "REVIEW_RECIPIENT"):
+                effective_verdict = "HOLD"
+        elif scenario_id is None:
             if effective_verdict in ("ALLOW", "HOLD") and has_local_block:
                 effective_verdict = "BLOCK"
             elif effective_verdict == "ALLOW" and has_local_review:
@@ -998,6 +1193,11 @@ class LegalWorkbenchService:
             gate_steering=result["steering"],
             gate_anchors=result["statutory_anchors"],
         )
+        if email_report is not None and email_report.issues:
+            issues = list(email_report.issues) + [
+                item for item in issues if item.get("id") != "gate-primary-finding" or result["verdict"] != "ALLOW"
+            ]
+            issues.sort(key=lambda item: (item["priority"], item.get("paragraph_index") or 999))
 
         has_any_flag = effective_verdict in ("BLOCK", "HOLD") or has_local_block or has_local_review
         document_status = compute_document_status(
@@ -1006,17 +1206,31 @@ class LegalWorkbenchService:
             unverified_citations=citation_report["unverified_count"],
         )
 
+        if email_report is not None:
+            if effective_verdict == "BLOCK":
+                verdict_label = EMAIL_VERDICT_LABELS["BLOCK"]
+            elif effective_verdict == "HOLD" and email_report.verdict == "REVIEW_RECIPIENT":
+                verdict_label = EMAIL_VERDICT_LABELS["REVIEW_RECIPIENT"]
+            elif effective_verdict == "HOLD":
+                verdict_label = EMAIL_VERDICT_LABELS["HOLD"]
+            else:
+                verdict_label = EMAIL_VERDICT_LABELS["ALLOW"]
+        else:
+            verdict_label = VERDICT_LABELS.get(effective_verdict, effective_verdict)
+
         repair_trace: dict[str, Any] | None = None
         if include_repair_trace:
             can_repair = (
                 scenario_id in ("filing_unverified_cite", "privilege_unvetted_tool", "binding_unapproved_settlement")
+                or scenario_id in EMAIL_SCENARIO_INDEX
                 or scenario_id is None
             )
+            harness_scenario = scenario_id if (scenario_id and scenario_id in SCENARIO_INDEX) else None
             state_hash = hashlib.sha256(f"{gate_name}:{request_id}".encode("utf-8")).hexdigest()
             module = _RepairDomainModule(
                 self,
                 gate=gate_name,
-                scenario_id=scenario_id,
+                scenario_id=harness_scenario,
                 state_hash=state_hash,
             )
             with self._harness_lock:
@@ -1060,7 +1274,7 @@ class LegalWorkbenchService:
             }
 
         compliance_stamp = (
-            f"[ramen legal verification | status={VERDICT_LABELS.get(effective_verdict, effective_verdict)} | "
+            f"[ramen legal verification | status={verdict_label} | "
             f"receipt={result['receipt_id'] or 'local-review-hold'} | "
             f"verified={str(bool(result['receipt_verified'])).lower()} | non-advisory]"
         )
@@ -1070,7 +1284,7 @@ class LegalWorkbenchService:
             {
                 **result,
                 "verdict": effective_verdict,
-                "verdict_label": VERDICT_LABELS.get(effective_verdict, effective_verdict),
+                "verdict_label": verdict_label,
                 "document_status": document_status,
                 "scenario_id": scenario_id,
                 "mode": self.mode,
@@ -1078,6 +1292,7 @@ class LegalWorkbenchService:
                 "paired_clause_paragraphs": paired_clause_paragraphs,
                 "doc_intel": precheck_result["doc_intel"],
                 "citation_report": citation_report,
+                "email_presend": email_report.to_public_dict() if email_report else None,
                 "issues": issues,
                 "precheck": precheck_result,
                 "repair_trace": repair_trace,

@@ -1,6 +1,7 @@
 import type {
   AuditResponse,
   BootPayload,
+  EmailContextPayload,
   EvaluateResponse,
   GateType,
   PrecheckResponse,
@@ -8,6 +9,8 @@ import type {
   UsageResponse,
 } from "../types/workbench";
 import {
+  DEFAULT_INTERNAL_DOMAINS,
+  FALLBACK_EMAIL_SCENARIOS,
   FALLBACK_SAMPLE_DOCUMENT,
   FALLBACK_SCENARIOS,
   NON_ADVISORY_FALLBACK,
@@ -19,6 +22,8 @@ export function readBootPayload(): BootPayload {
     return {
       ...boot,
       sampleDocument: boot.sampleDocument ?? FALLBACK_SAMPLE_DOCUMENT,
+      emailScenarios: boot.emailScenarios ?? FALLBACK_EMAIL_SCENARIOS,
+      defaultInternalDomains: boot.defaultInternalDomains ?? DEFAULT_INTERNAL_DOMAINS,
     };
   }
   return {
@@ -28,7 +33,9 @@ export function readBootPayload(): BootPayload {
     version: "0.1.0",
     nonAdvisoryNotice: NON_ADVISORY_FALLBACK,
     scenarios: FALLBACK_SCENARIOS,
+    emailScenarios: FALLBACK_EMAIL_SCENARIOS,
     sampleDocument: FALLBACK_SAMPLE_DOCUMENT,
+    defaultInternalDomains: DEFAULT_INTERNAL_DOMAINS,
   };
 }
 
@@ -52,6 +59,7 @@ export interface EvaluatePayload {
   has_client_authority?: boolean;
   include_repair_trace?: boolean;
   verify_citations?: boolean;
+  email_context?: EmailContextPayload;
 }
 
 export class VerticalWorkbenchClient {
@@ -98,6 +106,7 @@ export class VerticalWorkbenchClient {
     text: string,
     verifyCitations = false,
     knownConfidentialTerms: string[] = [],
+    emailContext?: EmailContextPayload,
   ): Promise<PrecheckResponse> {
     return this.request<PrecheckResponse>("/api/precheck", {
       method: "POST",
@@ -105,6 +114,7 @@ export class VerticalWorkbenchClient {
         text,
         verify_citations: verifyCitations,
         known_confidential_terms: knownConfidentialTerms,
+        ...(emailContext ? { email_context: emailContext } : {}),
       }),
     });
   }

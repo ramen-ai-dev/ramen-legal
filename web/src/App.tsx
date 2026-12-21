@@ -1,42 +1,96 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError, VerticalWorkbenchClient, readBootPayload } from "./lib/apiClient";
-import { detectHost, jumpToWordParagraph, readHostDocumentText } from "./lib/hostAdapter";
-import { FALLBACK_SAMPLE_DOCUMENT } from "./data/fallbackScenarios";
+import {
+  detectHost,
+  jumpToWordParagraph,
+  readHostDocumentText,
+  readOutlookComposeDraft,
+} from "./lib/hostAdapter";
+import {
+  DEFAULT_INTERNAL_DOMAINS,
+  FALLBACK_EMAIL_SCENARIOS,
+  FALLBACK_SAMPLE_DOCUMENT,
+} from "./data/fallbackScenarios";
 import type {
   ActiveView,
   AuditResponse,
   CuratedScenario,
+  EmailContextPayload,
+  EmailPreSendScenario,
   EvaluateResponse,
   GateType,
   PrecheckResponse,
+  ReviewSurface,
   ShadowReportResponse,
   UsageResponse,
 } from "./types/workbench";
 import { NonAdvisoryBanner } from "./components/NonAdvisoryBanner";
 import { UsageMeter } from "./components/UsageMeter";
 import { WorkflowPrecheckView } from "./components/WorkflowPrecheckView";
+import { EmailPreSendView } from "./components/EmailPreSendView";
 import { GovernanceTraceView } from "./components/GovernanceTraceView";
 import { AuditShadowView } from "./components/AuditShadowView";
+
+function splitListInput(raw: string): string[] {
+  return raw
+    .split(/[;,\n]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function initialSurfaceForHost(host: "word" | "outlook" | "browser"): ReviewSurface {
+  if (host === "outlook") return "email";
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("host") === "outlook") return "email";
+  }
+  return "document";
+}
 
 export function App() {
   const boot = useMemo(() => readBootPayload(), []);
   const client = useMemo(() => new VerticalWorkbenchClient(boot.token), [boot.token]);
   const host = useMemo(() => detectHost(), []);
   const sampleDocument = boot.sampleDocument ?? FALLBACK_SAMPLE_DOCUMENT;
+  const emailScenarios = boot.emailScenarios ?? FALLBACK_EMAIL_SCENARIOS;
+  const defaultDomains = boot.defaultInternalDomains ?? DEFAULT_INTERNAL_DOMAINS;
 
   const [activeView, setActiveView] = useState<ActiveView>("review");
+  const [reviewSurface, setReviewSurface] = useState<ReviewSurface>(() =>
+    initialSurfaceForHost(host),
+  );
+
+  // Document & Brief state
   const [selectedScenarioId, setSelectedScenarioId] = useState<string | null>(sampleDocument.id);
   const [gate, setGate] = useState<GateType>(sampleDocument.gate);
   const [documentText, setDocumentText] = useState<string>(sampleDocument.text);
   const [editorMode, setEditorMode] = useState<"preview" | "edit">("preview");
   const [highlightedParagraphs, setHighlightedParagraphs] = useState<number[]>([]);
 
+  // Outlook / Email Pre-Send state
+  const firstEmail = emailScenarios[0];
+  const [selectedEmailScenarioId, setSelectedEmailScenarioId] = useState<string | null>(
+    firstEmail?.id ?? null,
+  );
+  const [emailTo, setEmailTo] = useState<string>((firstEmail?.to ?? []).join(", "));
+  const [emailCc, setEmailCc] = useState<string>((firstEmail?.cc ?? []).join(", "));
+  const [emailSubject, setEmailSubject] = useState<string>(firstEmail?.subject ?? "");
+  const [emailAttachments, setEmailAttachments] = useState<string>(
+    (firstEmail?.attachment_names ?? []).join(", "),
+  );
+  const [internalDomainsInput, setInternalDomainsInput] = useState<string>(
+    defaultDomains.join(", "),
+  );
+  const [emailBody, setEmailBody] = useState<string>(firstEmail?.body ?? "");
+
+  // Shared review options
   const [showSuggestedFixes, setShowSuggestedFixes] = useState<boolean>(true);
   const [hasCounselApproval, setHasCounselApproval] = useState<boolean>(false);
   const [hasClientApproval, setHasClientApproval] = useState<boolean>(false);
   const [verifyCitationsOnline, setVerifyCitationsOnline] = useState<boolean>(false);
 
   const [precheck, setPrecheck] = useState<PrecheckResponse | null>(null);
+  const [emailPrecheck, setEmailPrecheck] = useState<PrecheckResponse | null>(null);
   const [evaluation, setEvaluation] = useState<EvaluateResponse | null>(null);
   const [audit, setAudit] = useState<AuditResponse | null>(null);
   const [shadow, setShadow] = useState<ShadowReportResponse | null>(null);
@@ -45,6 +99,7 @@ export function App() {
   const [busy, setBusy] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [hostStatus, setHostStatus] = useState<string | null>(null);
+  const [emailHostStatus, setEmailHostStatus] = useState<string | null>(null);
 
   const refreshComplianceRecord = useCallback(async () => {
     try {
@@ -66,6 +121,14 @@ export function App() {
   useEffect(() => {
     void refreshComplianceRecord();
   }, [refreshComplianceRecord]);
+
+  const buildEmailContext = (): EmailContextPayload => ({
+    to: splitListInput(emailTo),
+    cc: splitListInput(emailCc),
+    subject: emailSubject.trim(),
+    attachment_names: splitListInput(emailAttachments),
+    internal_domains: splitListInput(internalDomainsInput),
+  });
 
   const handleLoadSampleDocument = () => {
     setSelectedScenarioId(sampleDocument.id);
@@ -196,6 +259,7 @@ export function App() {
         : [paragraphIndex];
     setHighlightedParagraphs(targets);
     setEditorMode("preview");
+    setReviewSurface("document");
     setActiveView("review");
 
     if (host === "word") {
@@ -220,6 +284,139 @@ export function App() {
     }
   };
 
+  // Outlook / Email Pre-Send handlers
+  const handleLoadEmailScenario = (scenario: EmailPreSendScenario) => {
+    setSelectedEmailScenarioId(scenario.id);
+    setEmailTo(scenario.to.join(", "));
+    setEmailCc(scenario.cc.join(", "));
+    setEmailSubject(scenario.subject);
+    setEmailAttachments(scenario.attachment_names.join(", "));
+    setEmailBody(scenario.body);
+    setErrorMessage(null);
+    setEmailHostStatus(`Loaded email draft: ${scenario.title}`);
+  };
+
+  const handleQuickScanEmail = async (
+    overrideBody?: string,
+    overrideCtx?: EmailContextPayload,
+  ) => {
+    const ctx = overrideCtx ?? buildEmailContext();
+    const body = (overrideBody ?? emailBody).trim();
+    if (!body && !ctx.subject) return;
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      const res = await client.precheck(body, false, [], ctx);
+      setEmailPrecheck(res);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Email quick scan failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReadOutlookDraft = async () => {
+    setErrorMessage(null);
+    try {
+      const draft = await readOutlookComposeDraft({
+        to: splitListInput(emailTo),
+        cc: splitListInput(emailCc),
+        subject: emailSubject,
+        body: emailBody,
+        attachmentNames: splitListInput(emailAttachments),
+      });
+      setEmailTo(draft.to.join(", "));
+      setEmailCc(draft.cc.join(", "));
+      setEmailSubject(draft.subject);
+      setEmailAttachments(draft.attachmentNames.join(", "));
+      setEmailBody(draft.body);
+      setSelectedEmailScenarioId(null);
+      setEmailHostStatus(`Loaded draft from ${draft.source}.`);
+      await handleQuickScanEmail(draft.body, {
+        to: draft.to,
+        cc: draft.cc,
+        subject: draft.subject,
+        attachment_names: draft.attachmentNames,
+        internal_domains: splitListInput(internalDomainsInput),
+      });
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Unable to read Outlook draft.");
+    }
+  };
+
+  const handleRunEmailScenario = async (scenario: EmailPreSendScenario) => {
+    setSelectedEmailScenarioId(scenario.id);
+    setEmailTo(scenario.to.join(", "));
+    setEmailCc(scenario.cc.join(", "));
+    setEmailSubject(scenario.subject);
+    setEmailAttachments(scenario.attachment_names.join(", "));
+    setEmailBody(scenario.body);
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      const res = await client.evaluate({
+        scenario_id: scenario.id,
+        include_repair_trace: showSuggestedFixes,
+      });
+      setEvaluation(res);
+      setEmailPrecheck(res.precheck);
+      setUsage(res.usage);
+      setActiveView("findings");
+      await refreshComplianceRecord();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 429) {
+        setErrorMessage(
+          "Monthly allowance reached (20 / 20 checks). Contact sales or upgrade for unlimited reviews.",
+        );
+        await refreshComplianceRecord();
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : "Email pre-send check failed.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunFullEmailCheck = async () => {
+    const ctx = buildEmailContext();
+    const body = emailBody.trim();
+    if (!body && !ctx.subject) return;
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      const res = await client.evaluate({
+        document_text: body,
+        email_context: ctx,
+        has_counsel_signoff: hasCounselApproval,
+        has_client_authority: hasClientApproval,
+        include_repair_trace: showSuggestedFixes,
+      });
+      setEvaluation(res);
+      setEmailPrecheck(res.precheck);
+      setUsage(res.usage);
+      setActiveView("findings");
+      await refreshComplianceRecord();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 429) {
+        setErrorMessage(
+          "Monthly allowance reached (20 / 20 checks). Contact sales or upgrade for unlimited reviews.",
+        );
+        await refreshComplianceRecord();
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : "Email pre-send check failed.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const hostChipLabel =
+    host === "outlook"
+      ? "Outlook Add-In"
+      : host === "word"
+        ? "Word Add-In"
+        : "Browser Review";
+
   return (
     <div className="app-shell">
       <header className="masthead">
@@ -238,8 +435,8 @@ export function App() {
           </div>
         </div>
         <div className="status-chips">
-          <span className="chip chip-accent">
-            {host === "word" ? "Word Add-In" : "Browser Review"}
+          <span className="chip chip-accent" data-testid="host-badge">
+            {hostChipLabel}
           </span>
         </div>
       </header>
@@ -288,44 +485,120 @@ export function App() {
 
       <main className="main-content">
         {activeView === "review" && (
-          <WorkflowPrecheckView
-            host={host}
-            scenarios={boot.scenarios}
-            sampleDocument={sampleDocument}
-            selectedScenarioId={selectedScenarioId}
-            gate={gate}
-            documentText={documentText}
-            editorMode={editorMode}
-            highlightedParagraphs={highlightedParagraphs}
-            showSuggestedFixes={showSuggestedFixes}
-            hasCounselApproval={hasCounselApproval}
-            hasClientApproval={hasClientApproval}
-            verifyCitationsOnline={verifyCitationsOnline}
-            precheck={precheck}
-            busy={busy}
-            hostStatus={hostStatus}
-            onChangeEditorMode={setEditorMode}
-            onLoadSampleDocument={handleLoadSampleDocument}
-            onSelectScenario={handleSelectScenario}
-            onRunScenario={(s) => void handleRunScenario(s)}
-            onChangeGate={(g) => {
-              setGate(g);
-              setSelectedScenarioId(null);
-            }}
-            onChangeDocumentText={(v) => {
-              setDocumentText(v);
-              setSelectedScenarioId(null);
-              setHighlightedParagraphs([]);
-            }}
-            onToggleSuggestedFixes={setShowSuggestedFixes}
-            onToggleCounselApproval={setHasCounselApproval}
-            onToggleClientApproval={setHasClientApproval}
-            onToggleVerifyCitations={setVerifyCitationsOnline}
-            onReadHost={(scope) => void handleReadHost(scope)}
-            onQuickScan={() => void handleQuickScan()}
-            onRunFullCheck={() => void handleRunFullCheck()}
-            onJumpToParagraph={(idx, paired, note) => void handleJumpToParagraph(idx, paired, note)}
-          />
+          <>
+            <div className="surface-bar" role="tablist" aria-label="Review channel">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={reviewSurface === "document"}
+                data-testid="surface-document"
+                className={`surface-btn${reviewSurface === "document" ? " active" : ""}`}
+                onClick={() => setReviewSurface("document")}
+              >
+                Document &amp; Brief Review
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={reviewSurface === "email"}
+                data-testid="surface-email"
+                className={`surface-btn${reviewSurface === "email" ? " active" : ""}`}
+                onClick={() => setReviewSurface("email")}
+              >
+                Email Pre-Send (Outlook)
+              </button>
+            </div>
+
+            {reviewSurface === "document" ? (
+              <WorkflowPrecheckView
+                host={host}
+                scenarios={boot.scenarios}
+                sampleDocument={sampleDocument}
+                selectedScenarioId={selectedScenarioId}
+                gate={gate}
+                documentText={documentText}
+                editorMode={editorMode}
+                highlightedParagraphs={highlightedParagraphs}
+                showSuggestedFixes={showSuggestedFixes}
+                hasCounselApproval={hasCounselApproval}
+                hasClientApproval={hasClientApproval}
+                verifyCitationsOnline={verifyCitationsOnline}
+                precheck={precheck}
+                busy={busy}
+                hostStatus={hostStatus}
+                onChangeEditorMode={setEditorMode}
+                onLoadSampleDocument={handleLoadSampleDocument}
+                onSelectScenario={handleSelectScenario}
+                onRunScenario={(s) => void handleRunScenario(s)}
+                onChangeGate={(g) => {
+                  setGate(g);
+                  setSelectedScenarioId(null);
+                }}
+                onChangeDocumentText={(v) => {
+                  setDocumentText(v);
+                  setSelectedScenarioId(null);
+                  setHighlightedParagraphs([]);
+                }}
+                onToggleSuggestedFixes={setShowSuggestedFixes}
+                onToggleCounselApproval={setHasCounselApproval}
+                onToggleClientApproval={setHasClientApproval}
+                onToggleVerifyCitations={setVerifyCitationsOnline}
+                onReadHost={(scope) => void handleReadHost(scope)}
+                onQuickScan={() => void handleQuickScan()}
+                onRunFullCheck={() => void handleRunFullCheck()}
+                onJumpToParagraph={(idx, paired, note) =>
+                  void handleJumpToParagraph(idx, paired, note)
+                }
+              />
+            ) : (
+              <EmailPreSendView
+                host={host}
+                emailScenarios={emailScenarios}
+                selectedEmailScenarioId={selectedEmailScenarioId}
+                toInput={emailTo}
+                ccInput={emailCc}
+                subjectInput={emailSubject}
+                attachmentsInput={emailAttachments}
+                internalDomainsInput={internalDomainsInput}
+                bodyInput={emailBody}
+                showSuggestedFixes={showSuggestedFixes}
+                hasCounselApproval={hasCounselApproval}
+                hasClientApproval={hasClientApproval}
+                precheck={emailPrecheck}
+                busy={busy}
+                hostStatus={emailHostStatus}
+                onChangeTo={(v) => {
+                  setEmailTo(v);
+                  setSelectedEmailScenarioId(null);
+                }}
+                onChangeCc={(v) => {
+                  setEmailCc(v);
+                  setSelectedEmailScenarioId(null);
+                }}
+                onChangeSubject={(v) => {
+                  setEmailSubject(v);
+                  setSelectedEmailScenarioId(null);
+                }}
+                onChangeAttachments={(v) => {
+                  setEmailAttachments(v);
+                  setSelectedEmailScenarioId(null);
+                }}
+                onChangeInternalDomains={setInternalDomainsInput}
+                onChangeBody={(v) => {
+                  setEmailBody(v);
+                  setSelectedEmailScenarioId(null);
+                }}
+                onToggleSuggestedFixes={setShowSuggestedFixes}
+                onToggleCounselApproval={setHasCounselApproval}
+                onToggleClientApproval={setHasClientApproval}
+                onReadOutlookDraft={() => void handleReadOutlookDraft()}
+                onQuickScanEmail={() => void handleQuickScanEmail()}
+                onRunFullEmailCheck={() => void handleRunFullEmailCheck()}
+                onLoadEmailScenario={handleLoadEmailScenario}
+                onRunEmailScenario={(s) => void handleRunEmailScenario(s)}
+              />
+            )}
+          </>
         )}
 
         {activeView === "findings" && (
