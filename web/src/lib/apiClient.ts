@@ -1,0 +1,116 @@
+import type {
+  AuditResponse,
+  BootPayload,
+  EvaluateResponse,
+  GateType,
+  PrecheckResponse,
+  ShadowReportResponse,
+  UsageResponse,
+} from "../types/workbench";
+import { FALLBACK_SCENARIOS, NON_ADVISORY_FALLBACK } from "../data/fallbackScenarios";
+
+export function readBootPayload(): BootPayload {
+  const boot = typeof window !== "undefined" ? window.__WORKBENCH_BOOT__ : undefined;
+  if (boot && typeof boot.token === "string") {
+    return boot;
+  }
+  return {
+    token: "",
+    mode: "local",
+    vertical: "legal",
+    version: "0.1.0",
+    nonAdvisoryNotice: NON_ADVISORY_FALLBACK,
+    scenarios: FALLBACK_SCENARIOS,
+  };
+}
+
+export class ApiError extends Error {
+  status: number;
+  payload: unknown;
+
+  constructor(status: number, message: string, payload: unknown) {
+    super(message);
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
+export interface EvaluatePayload {
+  gate?: GateType;
+  scenario_id?: string;
+  document_text?: string;
+  channel?: string;
+  has_counsel_signoff?: boolean;
+  has_client_authority?: boolean;
+  include_repair_trace?: boolean;
+}
+
+export class VerticalWorkbenchClient {
+  private readonly token: string;
+
+  constructor(token: string) {
+    this.token = token;
+  }
+
+  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const headers = new Headers(init.headers);
+    if (this.token) {
+      headers.set("X-Workbench-Token", this.token);
+    }
+    if (init.body && !headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+    const response = await fetch(path, {
+      ...init,
+      headers,
+      credentials: "same-origin",
+    });
+    const text = await response.text();
+    let parsed: unknown = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = { detail: text };
+    }
+    if (!response.ok) {
+      const detail =
+        typeof parsed === "object" &&
+        parsed !== null &&
+        "detail" in parsed &&
+        typeof (parsed as { detail?: unknown }).detail === "string"
+          ? (parsed as { detail: string }).detail
+          : `Request failed with status ${response.status}`;
+      throw new ApiError(response.status, detail, parsed);
+    }
+    return parsed as T;
+  }
+
+  precheck(text: string, knownConfidentialTerms: string[] = []): Promise<PrecheckResponse> {
+    return this.request<PrecheckResponse>("/api/precheck", {
+      method: "POST",
+      body: JSON.stringify({
+        text,
+        known_confidential_terms: knownConfidentialTerms,
+      }),
+    });
+  }
+
+  evaluate(payload: EvaluatePayload): Promise<EvaluateResponse> {
+    return this.request<EvaluateResponse>("/api/evaluate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  audit(): Promise<AuditResponse> {
+    return this.request<AuditResponse>("/api/audit", { method: "GET" });
+  }
+
+  shadowReport(): Promise<ShadowReportResponse> {
+    return this.request<ShadowReportResponse>("/api/shadow-report", { method: "GET" });
+  }
+
+  usage(): Promise<UsageResponse> {
+    return this.request<UsageResponse>("/api/usage", { method: "GET" });
+  }
+}

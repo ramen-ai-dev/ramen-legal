@@ -1,0 +1,22 @@
+[project]
+name = "ramen-legal"
+version = "0.1.0"
+description = "Non-advisory legal-operations governance API and unified Word/browser workbench"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "ramen-foundry==0.7.0",
+    "ramen-ai-core==0.3.6",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "httpx>=0.27.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

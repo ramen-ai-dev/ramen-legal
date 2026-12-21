@@ -1,0 +1,76 @@
+"""Standardized 5-route Vertical Workbench JSON API router."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from api.engine import LegalWorkbenchService
+
+
+class PrecheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(default="", max_length=60000)
+    fields: dict[str, Any] | None = None
+    known_confidential_terms: list[str] = Field(default_factory=list, max_length=32)
+
+
+class EvaluateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gate: Literal["filing", "privilege", "binding"] | None = None
+    scenario_id: str | None = Field(default=None, max_length=64)
+    document_text: str | None = Field(default=None, max_length=60000)
+    channel: str | None = Field(default=None, max_length=64)
+    has_counsel_signoff: bool = False
+    has_client_authority: bool = False
+    include_repair_trace: bool = False
+
+
+def build_workbench_router(service: LegalWorkbenchService) -> APIRouter:
+    """Register strictly the 5 standardized vertical governance endpoints."""
+    router = APIRouter(prefix="/api", tags=["legal-governance"])
+
+    @router.post("/precheck")
+    def post_precheck(body: PrecheckRequest) -> dict[str, Any]:
+        return service.precheck(
+            text=body.text,
+            fields=body.fields,
+            known_confidential_terms=body.known_confidential_terms,
+        )
+
+    @router.post("/evaluate")
+    def post_evaluate(body: EvaluateRequest) -> JSONResponse:
+        try:
+            status_code, payload = service.evaluate(
+                gate=body.gate,
+                scenario_id=body.scenario_id,
+                document_text=body.document_text,
+                channel=body.channel,
+                has_counsel_signoff=body.has_counsel_signoff,
+                has_client_authority=body.has_client_authority,
+                include_repair_trace=body.include_repair_trace,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return JSONResponse(status_code=status_code, content=payload)
+
+    @router.get("/audit")
+    def get_audit() -> dict[str, Any]:
+        return service.audit()
+
+    @router.get("/shadow-report")
+    def get_shadow_report() -> dict[str, Any]:
+        return service.shadow_report()
+
+    @router.get("/usage")
+    def get_usage() -> dict[str, Any]:
+        return service.usage()
+
+    return router

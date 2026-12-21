@@ -1,0 +1,160 @@
+"""Local-first FastAPI server serving the 5-route legal API and unified web/dist workbench.
+
+Binds strictly to 127.0.0.1:8790 by default. Zero .env auto-loading.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Iterable
+from datetime import datetime
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+
+from api import __version__
+from api.engine import LegalWorkbenchService, NON_ADVISORY_NOTICE
+from api.routes import build_workbench_router
+from api.security import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    MAX_BODY_BYTES,
+    WorkbenchSecurityMiddleware,
+    allowed_hosts_for,
+    allowed_origins_for,
+    generate_session_token,
+    inject_boot_payload,
+    is_loopback_host,
+)
+from api.usage_store import FREEMIUM_MONTHLY_LIMIT
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_WEB_DIST = REPO_ROOT / "web" / "dist"
+DEFAULT_DATA_DIR = REPO_ROOT / "out" / "workbench_state"
+
+
+def create_app(
+    *,
+    mode: str = "local",
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    data_dir: Path | None = None,
+    web_dist: Path | None = None,
+    session_token: str | None = None,
+    extra_allowed_hosts: Iterable[str] = (),
+    extra_allowed_origins: Iterable[str] = (),
+    monthly_limit: int = FREEMIUM_MONTHLY_LIMIT,
+    clock: Callable[[], datetime] | None = None,
+) -> FastAPI:
+    """Create configured FastAPI application with security guard and static UI serving."""
+    token = session_token or generate_session_token()
+    service = LegalWorkbenchService(
+        data_dir=data_dir or DEFAULT_DATA_DIR,
+        mode=mode,
+        monthly_limit=monthly_limit,
+        clock=clock,
+    )
+    app = FastAPI(
+        title="ramen legal governance workbench",
+        version=__version__,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.state.service = service
+    app.state.session_token = token
+
+    app.include_router(build_workbench_router(service))
+
+    dist_dir = web_dist or DEFAULT_WEB_DIST
+    assets_dir = dist_dir / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    boot_data = {
+        "token": token,
+        "mode": mode,
+        "vertical": "legal",
+        "version": __version__,
+        "nonAdvisoryNotice": NON_ADVISORY_NOTICE,
+        "scenarios": service.public_scenarios(),
+    }
+
+    @app.get("/", response_class=HTMLResponse)
+    def serve_index() -> HTMLResponse:
+        index_file = dist_dir / "index.html"
+        if index_file.is_file():
+            html = index_file.read_text(encoding="utf-8")
+            return HTMLResponse(content=inject_boot_payload(html, boot_data))
+        fallback = (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<title>ramen legal workbench</title></head><body>"
+            "<h1>ramen legal workbench</h1>"
+            "<p>Build web/dist via npm run build to serve the unified UI.</p>"
+            "</body></html>"
+        )
+        return HTMLResponse(content=inject_boot_payload(fallback, boot_data))
+
+    app.add_middleware(
+        WorkbenchSecurityMiddleware,
+        session_token=token,
+        allowed_hosts=allowed_hosts_for(host, port, extra_allowed_hosts),
+        allowed_origins=allowed_origins_for(host, port, extra_allowed_origins),
+        max_body_bytes=MAX_BODY_BYTES,
+        route_body_caps={
+            "/api/precheck": MAX_BODY_BYTES,
+            "/api/evaluate": MAX_BODY_BYTES,
+        },
+    )
+    return app
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="ramen-legal-server",
+        description="Run the local ramen legal governance API and unified workbench.",
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--local",
+        action="store_true",
+        help="Run in offline Layer 1 + scripted Ed25519 mock mode (default).",
+    )
+    mode_group.add_argument(
+        "--keyed",
+        action="store_true",
+        help="Run against live ramen__legal_workflow_invariance using process-env RAMEN_API_KEY.",
+    )
+    parser.add_argument("--host", default=DEFAULT_HOST, help="Loopback bind host (default: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind port (default: 8790).")
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=DEFAULT_DATA_DIR,
+        help="Private 0o700 directory for SQLite and JSONL state.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    if not is_loopback_host(args.host):
+        raise SystemExit(
+            f"Refusing non-loopback bind host {args.host!r}; workbench binds strictly to 127.0.0.1."
+        )
+    mode = "keyed" if args.keyed else "local"
+    app = create_app(
+        mode=mode,
+        host=args.host,
+        port=args.port,
+        data_dir=args.data_dir,
+    )
+    print(f"ramen legal workbench ({mode}) listening on http://{args.host}:{args.port}")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

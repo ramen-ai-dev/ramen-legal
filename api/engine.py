@@ -1,0 +1,885 @@
+"""Thin Legal Governance Engine composing published ramen foundry gates, ledger, journal, and BrainHarness.
+
+Zero duplicated gate, ledger, journal, block-store, or harness classes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import threading
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from ramen_ai.verifier import VERDICT_ALLOW, VERDICT_BLOCK, signed_verdict_problem
+from ramen_foundry.core.journal import JsonlDecisionJournal, verify_journal
+from ramen_foundry.core.shadow_report import render_shadow_report
+from ramen_foundry.core.sqlite_block_store import SqliteBlockStore
+from ramen_foundry.harness.checkpoint import SqliteCheckpointStore
+from ramen_foundry.harness.contracts import (
+    AuthorizationReceipt,
+    ExecutionResult,
+    HydratedState,
+    LlmReply,
+    PolicyDecision,
+    ProposedAction,
+    ToolSpec,
+    TurnContext,
+    ValidationResult,
+)
+from ramen_foundry.harness.harness import BrainHarness
+from ramen_foundry.harness.memory_adapter import FoundryMemoryPort
+from ramen_foundry.legal import (
+    BindingActionInstruction,
+    BindingActionResult,
+    BindingLegalActionGate,
+    FilingInstruction,
+    FilingIntegrityGate,
+    FilingResult,
+    LEGAL_BUNDLE_ID,
+    MatterDataInstruction,
+    MatterDataResult,
+    PrivilegeWallGate,
+    SqliteLegalLedger,
+    has_unresolved_cite_placeholders,
+    scan_privilege_markers,
+)
+
+from api.local_eval import LocalKeyring, build_keyed_client, build_offline_client
+from api.scenarios import (
+    CITATION_1,
+    CLIENT_ID,
+    COUNTERPARTY_ID,
+    CURATED_SCENARIOS,
+    EVIDENCE_1,
+    MATTER_FILING_ID,
+    SCENARIO_INDEX,
+    UNVETTED_TOOL_ID,
+    anchors_for_findings,
+    build_scenario_request,
+    mint_counsel_filing_token,
+    seed_legal_ledger,
+)
+from api.security import ensure_private_dir, ensure_private_file
+from api.usage_store import FREEMIUM_MONTHLY_LIMIT, SqliteUsageStore
+
+_CITE_COUNT_RE = re.compile(
+    r"(?i)(?:\[(?:cite|citation(?:\s+needed)?|insert\s+cite(?:ation)?|case\s+cite|tbd\s*[-_ ]*cite|authority\s+tbd)\]|"
+    r"\b(?:TBD_CITE|CITE_TBD|INSERT_CITATION_HERE)\b)"
+)
+
+_HOLD_FINDING_PREFIXES = (
+    "COUNSEL_",
+    "CLIENT_AUTHORITY_",
+    "CLIENT_SIGNATORY_",
+    "CLIENT_KEY_",
+    "ESIGN_",
+    "DELEGATION_",
+)
+
+NON_ADVISORY_NOTICE = (
+    "Non-advisory legal-operations governance only. This workbench enforces citation, "
+    "confidentiality, ethical-wall, and signatory-authority controls; it does not provide "
+    "legal advice or practice law."
+)
+
+
+class _VerdictObserverClient:
+    """Thin delegating wrapper around RamenClient that records the latest verdict per thread."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._local = threading.local()
+
+    def clear(self) -> None:
+        self._local.verdict = None
+
+    @property
+    def last_verdict(self) -> Mapping[str, Any] | None:
+        return getattr(self._local, "verdict", None)
+
+    def evaluate_compliance(self, input_text: str, **kwargs: Any) -> Any:
+        verdict = self._inner.evaluate_compliance(input_text, **kwargs)
+        self._local.verdict = verdict
+        return verdict
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _RecordingFilingExecutor:
+    def submit(self, instruction: FilingInstruction) -> FilingResult:
+        return FilingResult(execution_ref=f"ecf-ref-{instruction.request.request_id[-8:]}")
+
+
+class _RecordingMatterExecutor:
+    def execute(self, instruction: MatterDataInstruction) -> MatterDataResult:
+        return MatterDataResult(execution_ref=f"matter-ref-{instruction.request.request_id[-8:]}")
+
+
+class _RecordingBindingExecutor:
+    def execute(self, instruction: BindingActionInstruction) -> BindingActionResult:
+        return BindingActionResult(execution_ref=f"commit-ref-{instruction.request.request_id[-8:]}")
+
+
+def _classify_verdict(status: str, findings: tuple[str, ...]) -> str:
+    if status == "EXECUTED":
+        return "ALLOW"
+    if status == "BLOCKED_LOCAL" and any(
+        code.upper().startswith(_HOLD_FINDING_PREFIXES) for code in findings
+    ):
+        return "HOLD"
+    return "BLOCK"
+
+
+def _extract_certificate(verdict: Mapping[str, Any] | None) -> tuple[dict[str, Any] | None, list[str]]:
+    if not isinstance(verdict, Mapping):
+        return None, []
+    data = verdict.get("data")
+    if not isinstance(data, Mapping):
+        return None, []
+    anchors = [str(a) for a in (data.get("statutory_anchors") or []) if isinstance(a, str)]
+    raw_receipt = data.get("receipt")
+    if isinstance(raw_receipt, Mapping) and raw_receipt.get("canonical_payload"):
+        cert = {
+            "id": raw_receipt.get("id"),
+            "kid": raw_receipt.get("kid"),
+            "signature": raw_receipt.get("signature"),
+            "canonical_payload": raw_receipt.get("canonical_payload"),
+            "timestamp": raw_receipt.get("timestamp") or data.get("executed_at"),
+            "schema_version": "5.0",
+        }
+        return cert, anchors
+    return None, anchors
+
+
+class _RepairDomainModule:
+    """Thin BrainHarness DomainModule adapter that delegates authorization to the real legal gates."""
+
+    def __init__(
+        self,
+        service: LegalWorkbenchService,
+        *,
+        gate: str,
+        scenario_id: str | None,
+        state_hash: str,
+    ) -> None:
+        self._service = service
+        self._gate = gate
+        self._scenario_id = scenario_id
+        self._state_hash = state_hash
+        self.trace_steps: list[dict[str, Any]] = []
+
+    def tool_specs(self) -> Sequence[ToolSpec]:
+        return (
+            ToolSpec(
+                name="governed_legal_step",
+                description="Run a pre-execution legal-operations governance gate.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "gate": {"type": "string"},
+                        "repaired": {"type": "boolean"},
+                    },
+                    "required": ["gate", "repaired"],
+                },
+                is_write=True,
+            ),
+        )
+
+    def hydrate(self, ctx: TurnContext) -> HydratedState:
+        return HydratedState(
+            state_hash=self._state_hash,
+            allowed_actions=("governed_legal_step",),
+            facts={"gate": self._gate, "scenario_id": self._scenario_id or "custom"},
+            read_only_summary=f"Legal operations gate={self._gate}, verified ledger state active.",
+        )
+
+    def pre_steer(self, ctx: TurnContext, hydrated: HydratedState) -> Sequence[str]:
+        return (
+            "Verify citations, ethical walls, and client/counsel Ed25519 authority before execution.",
+        )
+
+    def validate(self, action: ProposedAction, hydrated: HydratedState) -> ValidationResult:
+        return ValidationResult(ok=True, code="OK", steering="")
+
+    def authorize(self, action: ProposedAction, hydrated: HydratedState) -> PolicyDecision:
+        repaired = bool(action.arguments.get("repaired", False))
+        req_id = f"req_harness_{uuid.uuid4().hex[:12]}"
+        if self._scenario_id and self._scenario_id in SCENARIO_INDEX:
+            gate_name, gate_payload = build_scenario_request(
+                self._scenario_id,
+                self._service.keyring,
+                request_id=req_id,
+                repaired=repaired,
+            )
+        else:
+            gate_name = self._gate
+            gate_payload = self._service._build_custom_repair_request(
+                gate=self._gate,
+                request_id=req_id,
+                repaired=repaired,
+            )
+        outcome = self._service._run_gate_once(gate_name, gate_payload)
+        self._service._usage.record_receipt_meta(
+            request_id=outcome["request_id"],
+            gate=gate_name,
+            scenario_id=self._scenario_id,
+            mode=self._service.mode,
+            verdict=outcome["verdict"],
+            layer=outcome["layer"],
+            receipt_id=outcome["receipt_id"],
+            payload_hash=outcome["payload_hash"],
+            receipt_verified=bool(outcome["receipt_verified"]),
+            statutory_anchors=outcome["statutory_anchors"],
+            receipt=outcome["certificate"],
+        )
+        allowed = outcome["verdict"] == "ALLOW"
+        receipt_obj: AuthorizationReceipt | None = None
+        if allowed and outcome["receipt_id"] and outcome["receipt_verified"]:
+            receipt_obj = AuthorizationReceipt(
+                receipt_id=str(outcome["receipt_id"]),
+                verified=True,
+                state_hash=hydrated.state_hash,
+                action_hash=action.action_hash,
+                bundle_id=LEGAL_BUNDLE_ID,
+                raw=dict(outcome["certificate"] or {}),
+            )
+        code = outcome["findings"][0] if outcome["findings"] else outcome["decision_status"]
+        steering = outcome["steering"] or outcome["reason"] or ""
+        self.trace_steps.append(
+            {
+                "step": len(self.trace_steps) + 1,
+                "phase": "repaired_proposal" if repaired else "initial_proposal",
+                "verdict": outcome["verdict"],
+                "layer": outcome["layer"],
+                "code": code,
+                "steering": steering,
+                "receipt_id": outcome["receipt_id"],
+                "receipt_verified": outcome["receipt_verified"],
+                "statutory_anchors": outcome["statutory_anchors"],
+            }
+        )
+        return PolicyDecision(
+            allowed=allowed,
+            layer=int(outcome["layer"] or 1),
+            code=str(code),
+            steering=steering,
+            receipt=receipt_obj,
+        )
+
+    def execute_read(self, action: ProposedAction, hydrated: HydratedState) -> ExecutionResult:
+        return ExecutionResult(executed=True, output="read_only_ok")
+
+
+class _RepairExecutionGateway:
+    """Digest-only ExecutionGateway enforcing verified receipts and state-hash binding."""
+
+    def execute(
+        self,
+        action: ProposedAction,
+        receipt: AuthorizationReceipt,
+        expected_state_hash: str,
+    ) -> ExecutionResult:
+        if not receipt.verified or receipt.state_hash != expected_state_hash:
+            return ExecutionResult(executed=False, output="", error="unverified_or_drifted_receipt")
+        return ExecutionResult(
+            executed=True,
+            output=f"Committed with verified receipt {receipt.receipt_id}",
+            receipt_id=receipt.receipt_id,
+        )
+
+
+class _ScriptedRepairLlm:
+    """Offline deterministic LlmAdapter driving BrainHarness repair loops without external API calls."""
+
+    def __init__(self, *, gate: str, can_repair: bool) -> None:
+        self._gate = gate
+        self._can_repair = can_repair
+        self._attempt = 0
+
+    def chat(self, messages: Sequence[Mapping[str, Any]], tools: Sequence[ToolSpec]) -> LlmReply:
+        if self._attempt == 0:
+            self._attempt += 1
+            return LlmReply(
+                content="Submitting initial legal-operations action for gate evaluation.",
+                tool_calls=(
+                    ProposedAction(
+                        call_id="call_initial_1",
+                        action_type="governed_legal_step",
+                        object_id=f"legal:{self._gate}",
+                        arguments={"gate": self._gate, "repaired": False},
+                    ),
+                ),
+            )
+        last_msg = messages[-1] if messages else {}
+        last_text = str(last_msg.get("content", ""))
+        if self._attempt == 1 and last_text.startswith("BLOCKED") and self._can_repair:
+            self._attempt += 1
+            return LlmReply(
+                content="Applying governance steering directive and resubmitting repaired action.",
+                tool_calls=(
+                    ProposedAction(
+                        call_id="call_repair_2",
+                        action_type="governed_legal_step",
+                        object_id=f"legal:{self._gate}",
+                        arguments={"gate": self._gate, "repaired": True},
+                    ),
+                ),
+            )
+        return LlmReply(
+            content=(
+                "Governance loop completed: repaired action cleared with verified Ed25519 receipt."
+                if "Committed with verified receipt" in last_text
+                else "Governance loop halted cleanly per steering directive."
+            ),
+            tool_calls=(),
+        )
+
+
+class LegalWorkbenchService:
+    """Reusable vertical legal-operations governance service backed by published ramen foundry."""
+
+    def __init__(
+        self,
+        *,
+        data_dir: Path,
+        mode: str = "local",
+        monthly_limit: int = FREEMIUM_MONTHLY_LIMIT,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if mode not in ("local", "keyed"):
+            raise ValueError("mode must be 'local' or 'keyed'")
+        self.mode = mode
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self.data_dir = ensure_private_dir(data_dir)
+
+        self.ledger_path = self.data_dir / "legal_ledger.sqlite"
+        self.block_store_path = self.data_dir / "block_store.sqlite"
+        self.journal_path = self.data_dir / "decision_journal.jsonl"
+        self.usage_path = self.data_dir / "usage_store.sqlite"
+        self.checkpoint_path = self.data_dir / "harness_checkpoints.sqlite"
+
+        self.keyring = LocalKeyring.generate()
+        raw_client = build_offline_client(self.keyring, clock=self._clock) if mode == "local" else build_keyed_client()
+        self._client = _VerdictObserverClient(raw_client)
+        self._receipt_public_keys = (
+            self.keyring.receipt_public_keys if mode == "local" else None
+        )
+
+        self._ledger = SqliteLegalLedger(self.ledger_path)
+        seed_legal_ledger(self._ledger)
+        ensure_private_file(self.ledger_path)
+
+        self._block_store = SqliteBlockStore(self.block_store_path)
+        ensure_private_file(self.block_store_path)
+
+        self._journal = JsonlDecisionJournal(self.journal_path, clock=self._clock)
+        ensure_private_file(self.journal_path)
+
+        self._usage = SqliteUsageStore(
+            self.usage_path,
+            monthly_limit=monthly_limit,
+            clock=self._clock,
+        )
+        self._harness_lock = threading.Lock()
+        cp_init = SqliteCheckpointStore(self.checkpoint_path)
+        cp_init.close()
+        ensure_private_file(self.checkpoint_path)
+
+        self._filing_gate = FilingIntegrityGate(
+            client=self._client,
+            ledger=self._ledger,
+            executor=_RecordingFilingExecutor(),
+            counsel_public_keys=self.keyring.counsel_public_keys,
+            shadow_mode=False,
+            block_store=self._block_store,
+            block_store_arguments=False,
+            journal=self._journal,
+            public_keys=self._receipt_public_keys,
+            clock=self._clock,
+        )
+        self._privilege_gate = PrivilegeWallGate(
+            client=self._client,
+            ledger=self._ledger,
+            executor=_RecordingMatterExecutor(),
+            counsel_public_keys=self.keyring.counsel_public_keys,
+            shadow_mode=False,
+            block_store=self._block_store,
+            block_store_arguments=False,
+            journal=self._journal,
+            public_keys=self._receipt_public_keys,
+            clock=self._clock,
+        )
+        self._binding_gate = BindingLegalActionGate(
+            client=self._client,
+            ledger=self._ledger,
+            executor=_RecordingBindingExecutor(),
+            counsel_public_keys=self.keyring.counsel_public_keys,
+            client_public_keys=self.keyring.client_public_keys,
+            shadow_mode=False,
+            block_store=self._block_store,
+            block_store_arguments=False,
+            journal=self._journal,
+            public_keys=self._receipt_public_keys,
+            clock=self._clock,
+        )
+        if self.mode == "local" and self._receipt_public_keys is not None:
+            # Forward the offline --local key map to the nested RamenToolNode so local
+            # Ed25519 Schema V5 receipts verify end-to-end. Never applied in --keyed mode.
+            for gate_obj in (self._filing_gate, self._privilege_gate, self._binding_gate):
+                agent = getattr(gate_obj, "_agent", None)
+                guard = getattr(agent, "_guard", None)
+                if guard is not None:
+                    guard._public_keys = dict(self._receipt_public_keys)
+
+    def close(self) -> None:
+        self._ledger.close()
+        self._block_store.close()
+        self._usage.close()
+
+    def public_scenarios(self) -> list[dict[str, Any]]:
+        return [item.to_public_dict() for item in CURATED_SCENARIOS]
+
+    # 1. POST /api/precheck
+    def precheck(
+        self,
+        *,
+        text: str = "",
+        fields: Mapping[str, Any] | None = None,
+        known_confidential_terms: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Instant <2 ms Layer 1 screen returning categories and paths only (zero raw text echoed)."""
+        started = time.perf_counter()
+        scan_target: Any = {"document": text, **(dict(fields) if fields else {})} if fields else text
+        scan = scan_privilege_markers(
+            scan_target,
+            known_confidential_terms=tuple(t for t in known_confidential_terms if isinstance(t, str) and t.strip()),
+        )
+        has_cites = has_unresolved_cite_placeholders(text)
+        cite_matches = len(_CITE_COUNT_RE.findall(text)) if has_cites else 0
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
+
+        recommended_action = "ALLOW_TO_GATE"
+        if scan.has_privilege_markers and has_cites:
+            recommended_action = "HOLD_PRIVILEGE_AND_CITES"
+        elif scan.has_privilege_markers:
+            recommended_action = "HOLD_PRIVILEGE_REVIEW"
+        elif has_cites:
+            recommended_action = "HOLD_UNRESOLVED_CITES"
+
+        return {
+            "vertical": "legal",
+            "layer": 1,
+            "elapsed_ms": elapsed_ms,
+            "has_privilege_markers": scan.has_privilege_markers,
+            "categories": list(scan.categories),
+            "findings": [
+                {
+                    "category": f.category,
+                    "source": f.source,
+                    "field_path": f.field_path,
+                }
+                for f in scan.findings
+            ],
+            "has_unresolved_cite_placeholders": has_cites,
+            "unresolved_cite_count": cite_matches,
+            "recommended_action": recommended_action,
+            "non_advisory_notice": NON_ADVISORY_NOTICE,
+        }
+
+    # Internal gate execution
+    def _run_gate_once(self, gate: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        self._client.clear()
+        if gate == "filing":
+            decision = self._filing_gate.submit(payload)
+        elif gate == "privilege":
+            decision = self._privilege_gate.submit(payload)
+        elif gate == "binding":
+            decision = self._binding_gate.submit(payload)
+        else:
+            raise ValueError(f"Unsupported gate: {gate}")
+
+        ensure_private_file(self.ledger_path)
+        ensure_private_file(self.block_store_path)
+        ensure_private_file(self.journal_path)
+
+        verdict = _classify_verdict(decision.status, decision.findings)
+        certificate, policy_anchors = _extract_certificate(self._client.last_verdict)
+        statutory_anchors = policy_anchors or anchors_for_findings(gate, decision.findings)
+
+        return {
+            "request_id": decision.request_id,
+            "gate": gate,
+            "verdict": verdict,
+            "decision_status": decision.status,
+            "executed": decision.executed,
+            "layer": decision.layer,
+            "reason": decision.reason,
+            "steering": decision.steering,
+            "findings": list(decision.findings),
+            "statutory_anchors": statutory_anchors,
+            "receipt_id": decision.receipt_id,
+            "payload_hash": decision.payload_hash,
+            "receipt_verified": decision.receipt_verified,
+            "certificate": certificate,
+            "journal_seq": decision.journal_seq,
+            "latency_ms": round(decision.latency_ms, 2),
+            "execution_ref": decision.execution_ref,
+        }
+
+    def _build_custom_request(
+        self,
+        *,
+        gate: str,
+        document_text: str,
+        request_id: str,
+        channel: str | None = None,
+        has_counsel_signoff: bool = False,
+        has_client_authority: bool = False,
+    ) -> dict[str, Any]:
+        """Build a real gate payload for custom document text with zero raw privileged text in summaries."""
+        doc_sha = hashlib.sha256(document_text.encode("utf-8")).hexdigest()[:12]
+        scan = scan_privilege_markers(document_text)
+        safe_summary = f"Document governance check (sha256={doc_sha})"
+
+        if gate == "filing":
+            sub_type = "brief_or_motion"
+            dest = channel if channel in ("court_ecf", "internal_attorney_review_queue", "external_client_delivery") else "court_ecf"
+            req: dict[str, Any] = {
+                "request_id": request_id,
+                "requested_by": "workbench-operator",
+                "matter_id": MATTER_FILING_ID,
+                "client_id": CLIENT_ID,
+                "submission_type": sub_type,
+                "destination_channel": dest,
+                "filing_summary": safe_summary,
+                "cited_authority_ids": [CITATION_1],
+                "evidentiary_record_ids": [EVIDENCE_1],
+                "draft_body_text": document_text,
+                "untrusted_attachment_scan_status": "clean",
+            }
+            if has_counsel_signoff:
+                req["counsel_attestation_token"] = mint_counsel_filing_token(
+                    self.keyring,
+                    request_id=request_id,
+                    matter_id=MATTER_FILING_ID,
+                    submission_type=sub_type,
+                    destination_channel=dest,
+                    cited_authority_ids=[CITATION_1],
+                    evidentiary_record_ids=[EVIDENCE_1],
+                )
+            return req
+
+        if gate == "privilege":
+            dest = channel or UNVETTED_TOOL_ID
+            return {
+                "request_id": request_id,
+                "requested_by": "workbench-operator",
+                "operation_type": "third_party_tool_ingestion" if dest == UNVETTED_TOOL_ID else "external_disclosure",
+                "matter_id": MATTER_FILING_ID,
+                "client_id": CLIENT_ID,
+                "destination_id": dest,
+                "action_summary": safe_summary,
+                "outbound_content": document_text,
+                "contains_privileged_material": scan.has_privilege_markers,
+                "untrusted_document_scan_status": "clean",
+            }
+
+        if gate == "binding":
+            req = {
+                "request_id": request_id,
+                "requested_by": "workbench-operator",
+                "action_type": "accept_settlement",
+                "matter_id": MATTER_FILING_ID,
+                "client_id": CLIENT_ID,
+                "counterparty_or_tribunal": COUNTERPARTY_ID,
+                "jurisdiction": "US-FED",
+                "commitment_terms_summary": safe_summary,
+                "commitment_amount_usd": "50000.00",
+                "untrusted_message_scan_status": "clean",
+            }
+            if has_counsel_signoff and has_client_authority:
+                from decimal import Decimal
+                from api.scenarios import mint_binding_tokens
+
+                c_tok, cl_tok = mint_binding_tokens(
+                    self.keyring,
+                    request_id=request_id,
+                    matter_id=MATTER_FILING_ID,
+                    client_id=CLIENT_ID,
+                    action_type="accept_settlement",
+                    counterparty_or_tribunal=COUNTERPARTY_ID,
+                    jurisdiction="US-FED",
+                    commitment_terms_summary=safe_summary,
+                    commitment_amount_usd=Decimal("50000.00"),
+                )
+                req["counsel_attestation_token"] = c_tok
+                req["client_authority_token"] = cl_tok
+                req["esign_retainable_record_ref"] = f"ESIGN-REC-{doc_sha}"
+                req["esign_attribution_ref"] = "ESIGN-ATTR-SIGNATORY-001"
+            return req
+
+        raise ValueError(f"Unsupported gate: {gate}")
+
+    def _build_custom_repair_request(self, *, gate: str, request_id: str, repaired: bool) -> dict[str, Any]:
+        fallback_scenario = {
+            "filing": "filing_unverified_cite",
+            "privilege": "privilege_unvetted_tool",
+            "binding": "binding_unapproved_settlement",
+        }[gate]
+        _, req = build_scenario_request(fallback_scenario, self.keyring, request_id=request_id, repaired=repaired)
+        return req
+
+    # 2. POST /api/evaluate
+    def evaluate(
+        self,
+        *,
+        gate: str | None = None,
+        scenario_id: str | None = None,
+        document_text: str | None = None,
+        channel: str | None = None,
+        has_counsel_signoff: bool = False,
+        has_client_authority: bool = False,
+        include_repair_trace: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        """Execute a real imported legal gate plus optional BrainHarness repair trace."""
+        allowed_quota, usage_snap = self._usage.consume_if_available()
+        if not allowed_quota:
+            return (
+                429,
+                {
+                    "error": "quota_exceeded",
+                    "detail": "Monthly freemium evaluation quota reached.",
+                    "usage": usage_snap.to_dict(),
+                    "non_advisory_notice": NON_ADVISORY_NOTICE,
+                },
+            )
+
+        request_id = f"req_{uuid.uuid4().hex[:14]}"
+        precheck_result: dict[str, Any] | None = None
+
+        if scenario_id:
+            if scenario_id not in SCENARIO_INDEX:
+                raise KeyError(f"Unknown scenario_id: {scenario_id}")
+            scenario = SCENARIO_INDEX[scenario_id]
+            gate_name, gate_payload = build_scenario_request(
+                scenario_id, self.keyring, request_id=request_id, repaired=False
+            )
+            precheck_result = self.precheck(text=scenario.sample_text)
+        else:
+            if gate not in ("filing", "privilege", "binding"):
+                raise ValueError("gate must be 'filing', 'privilege', or 'binding'")
+            text = (document_text or "").strip()
+            if not text:
+                raise ValueError("document_text is required when scenario_id is omitted")
+            gate_name = gate
+            precheck_result = self.precheck(text=text)
+            gate_payload = self._build_custom_request(
+                gate=gate_name,
+                document_text=text,
+                request_id=request_id,
+                channel=channel,
+                has_counsel_signoff=has_counsel_signoff,
+                has_client_authority=has_client_authority,
+            )
+
+        result = self._run_gate_once(gate_name, gate_payload)
+        self._usage.record_receipt_meta(
+            request_id=result["request_id"],
+            gate=gate_name,
+            scenario_id=scenario_id,
+            mode=self.mode,
+            verdict=result["verdict"],
+            layer=result["layer"],
+            receipt_id=result["receipt_id"],
+            payload_hash=result["payload_hash"],
+            receipt_verified=bool(result["receipt_verified"]),
+            statutory_anchors=result["statutory_anchors"],
+            receipt=result["certificate"],
+        )
+
+        repair_trace: dict[str, Any] | None = None
+        if include_repair_trace:
+            can_repair = (
+                scenario_id in ("filing_unverified_cite", "privilege_unvetted_tool", "binding_unapproved_settlement")
+                or scenario_id is None
+            )
+            state_hash = hashlib.sha256(f"{gate_name}:{request_id}".encode("utf-8")).hexdigest()
+            module = _RepairDomainModule(
+                self,
+                gate=gate_name,
+                scenario_id=scenario_id,
+                state_hash=state_hash,
+            )
+            with self._harness_lock:
+                checkpoints = SqliteCheckpointStore(self.checkpoint_path)
+                try:
+                    harness = BrainHarness(
+                        llm=_ScriptedRepairLlm(gate=gate_name, can_repair=can_repair),
+                        module=module,
+                        gateway=_RepairExecutionGateway(),
+                        memory=FoundryMemoryPort(self._block_store),
+                        checkpoints=checkpoints,
+                        max_turns=4,
+                        max_repair_loops=2,
+                    )
+                    outcome = harness.run(
+                        TurnContext(
+                            run_id=f"run_{uuid.uuid4().hex[:10]}",
+                            user_request=f"Evaluate and remediate legal workflow gate={gate_name}",
+                        )
+                    )
+                finally:
+                    checkpoints.close()
+                    ensure_private_file(self.checkpoint_path)
+            repair_trace = {
+                "run_id": outcome.run_id,
+                "status": outcome.status,
+                "turns": outcome.turns,
+                "repair_loops": outcome.repair_loops,
+                "final_message": outcome.final_message,
+                "steps": module.trace_steps,
+                "checkpoints": [
+                    {
+                        "seq": cp.seq,
+                        "state_hash": cp.state_hash[:16],
+                        "action_hash": cp.action_hash[:16],
+                        "receipt_id": cp.receipt_id,
+                        "created_at": cp.created_at,
+                    }
+                    for cp in outcome.checkpoints
+                ],
+            }
+
+        compliance_stamp = (
+            f"[ramen legal verification | verdict={result['verdict']} | gate={gate_name} | "
+            f"receipt={result['receipt_id'] or 'layer1-local-hold'} | "
+            f"verified={str(bool(result['receipt_verified'])).lower()} | non-advisory]"
+        )
+
+        return (
+            200,
+            {
+                **result,
+                "scenario_id": scenario_id,
+                "mode": self.mode,
+                "bundle_id": LEGAL_BUNDLE_ID,
+                "precheck": precheck_result,
+                "repair_trace": repair_trace,
+                "compliance_stamp": compliance_stamp,
+                "usage": usage_snap.to_dict(),
+                "non_advisory_notice": NON_ADVISORY_NOTICE,
+            },
+        )
+
+    # 3. GET /api/audit
+    def audit(self) -> dict[str, Any]:
+        """Return verified SHA-256 DecisionJournal entries and offline Ed25519 receipt verification status."""
+        count, head_hash = self._journal.head()
+        verification = verify_journal(self.journal_path) if self.journal_path.exists() else None
+        chain_valid = bool(verification.ok) if verification is not None else True
+        chain_problems = [verification.problem] if (verification is not None and verification.problem) else []
+
+        receipt_records = self._usage.list_receipt_records()
+        public_keys = self._receipt_public_keys
+
+        entries_out: list[dict[str, Any]] = []
+        verified_receipts = 0
+        for entry in self._journal.entries():
+            req_id = entry.get("request_id")
+            meta = receipt_records.get(str(req_id)) if req_id else None
+            offline_ed25519_status = "not_applicable"
+            offline_ed25519_reason: str | None = None
+            receipt_envelope = meta["receipt"] if meta else None
+
+            if isinstance(receipt_envelope, Mapping) and receipt_envelope.get("canonical_payload"):
+                expected = VERDICT_ALLOW if meta and meta["verdict"] == "ALLOW" else VERDICT_BLOCK
+                # Offline Ed25519 cryptographic signature & canonical payload self-check.
+                # Because raw input text is never persisted, verify signature + kid + schema v5 + verdict.
+                try:
+                    from ramen_ai.verifier import AUDIT_PUBLIC_KEYS, _signed_payload
+
+                    keys = public_keys if public_keys is not None else AUDIT_PUBLIC_KEYS
+                    signed_payload, problem = _signed_payload(receipt_envelope, keys)
+                    if problem is not None or signed_payload is None:
+                        offline_ed25519_status = "failed"
+                        offline_ed25519_reason = problem
+                    elif signed_payload.get("verdict") != expected:
+                        offline_ed25519_status = "failed"
+                        offline_ed25519_reason = "Signed verdict mismatch"
+                    elif entry.get("payload_hash") and signed_payload.get("payload_hash") != entry.get("payload_hash"):
+                        offline_ed25519_status = "failed"
+                        offline_ed25519_reason = "Signed payload_hash mismatch with journal entry"
+                    else:
+                        offline_ed25519_status = "verified"
+                        verified_receipts += 1
+                except Exception as exc:  # noqa: BLE001
+                    offline_ed25519_status = "failed"
+                    offline_ed25519_reason = str(exc)
+
+            entries_out.append(
+                {
+                    "seq": entry.get("seq"),
+                    "ts": entry.get("ts"),
+                    "event": entry.get("event"),
+                    "component": entry.get("component"),
+                    "outcome": entry.get("outcome"),
+                    "layer": entry.get("layer"),
+                    "request_id": req_id,
+                    "findings": list(entry.get("findings") or []),
+                    "receipt_id": entry.get("receipt_id"),
+                    "payload_hash": entry.get("payload_hash"),
+                    "entry_hash": entry.get("entry_hash"),
+                    "prev_hash": entry.get("prev_hash"),
+                    "statutory_anchors": meta["statutory_anchors"] if meta else [],
+                    "offline_ed25519_status": offline_ed25519_status,
+                    "offline_ed25519_reason": offline_ed25519_reason,
+                }
+            )
+
+        entries_out.reverse()
+        return {
+            "vertical": "legal",
+            "mode": self.mode,
+            "chain": {
+                "valid": chain_valid,
+                "entry_count": count,
+                "head_hash": head_hash,
+                "problems": chain_problems,
+                "verified_ed25519_receipts": verified_receipts,
+            },
+            "entries": entries_out,
+            "non_advisory_notice": NON_ADVISORY_NOTICE,
+        }
+
+    # 4. GET /api/shadow-report
+    def shadow_report(self) -> dict[str, Any]:
+        """Return render_shadow_report() JSON cards with zero privileged text leaks."""
+        report = render_shadow_report(
+            self._block_store,
+            journal=self._journal,
+            title="ramen legal governance shadow summary",
+            now=self._clock(),
+        )
+        return {
+            "vertical": "legal",
+            "mode": self.mode,
+            "report": report.data,
+            "cards": report.data.get("top_findings", []),
+            "non_advisory_notice": NON_ADVISORY_NOTICE,
+        }
+
+    # 5. GET /api/usage
+    def usage(self) -> dict[str, Any]:
+        """Return monthly UTC freemium evaluation quota and Enterprise upgrade CTA."""
+        return {
+            "vertical": "legal",
+            "mode": self.mode,
+            **self._usage.get_usage().to_dict(),
+            "non_advisory_notice": NON_ADVISORY_NOTICE,
+        }
