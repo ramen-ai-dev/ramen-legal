@@ -8,6 +8,20 @@ const { chromium } = require("../web/node_modules/playwright-core");
 
 const BASE_URL = process.env.WORKBENCH_URL || "http://127.0.0.1:8790";
 
+const FORBIDDEN_VISIBLE_JARGON = [
+  "FilingIntegrityGate",
+  "PrivilegeWallGate",
+  "BindingLegalActionGate",
+  "BrainHarness",
+  "Attach counsel Ed25519 sign-off",
+  "Instant Layer 1 Pre-Check",
+  "Latency",
+  "ALLOW_TO_GATE",
+  "DETECTED CATEGORIES",
+  "BLOCKED_LOCAL",
+  "BLOCKED_LIVE",
+];
+
 function findChromiumExecutable() {
   if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
     return process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
@@ -22,7 +36,15 @@ function findChromiumExecutable() {
     for (const dir of dirs) {
       const candidates = [
         path.join(cacheDir, dir, "chrome-headless-shell-mac-arm64", "chrome-headless-shell"),
-        path.join(cacheDir, dir, "chrome-mac-arm64", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+        path.join(
+          cacheDir,
+          dir,
+          "chrome-mac-arm64",
+          "Google Chrome for Testing.app",
+          "Contents",
+          "MacOS",
+          "Google Chrome for Testing",
+        ),
         path.join(cacheDir, dir, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
       ];
       for (const candidate of candidates) {
@@ -35,11 +57,16 @@ function findChromiumExecutable() {
   return undefined;
 }
 
-async function assertNoOverflowAndLightTheme(page, label, width) {
-  const metrics = await page.evaluate(() => {
+async function assertCleanLayoutAndCopy(page, label, width) {
+  const metrics = await page.evaluate((jargonList) => {
     const doc = document.documentElement;
-    const bodyBg = getComputedStyle(document.body).backgroundColor;
-    const panels = Array.from(document.querySelectorAll(".panel, .light-well, .mono-block, .audit-row"));
+    const bodyText = document.body.innerText || "";
+    const foundJargon = jargonList.filter((term) => bodyText.includes(term));
+    const logo = document.querySelector('[data-testid="brand-logo"]');
+    const logoLoaded = Boolean(logo && logo.complete && logo.naturalWidth > 0);
+    const panels = Array.from(
+      document.querySelectorAll(".panel, .light-well, .mono-block, .audit-row, .issue-card"),
+    );
     const darkBoxes = [];
     for (const el of panels) {
       const bg = getComputedStyle(el).backgroundColor;
@@ -54,21 +81,31 @@ async function assertNoOverflowAndLightTheme(page, label, width) {
     return {
       innerWidth: window.innerWidth,
       scrollWidth: doc.scrollWidth,
-      bodyBg,
+      logoLoaded,
+      logoWidth: logo ? logo.naturalWidth : 0,
+      foundJargon,
       darkBoxes,
     };
-  });
+  }, FORBIDDEN_VISIBLE_JARGON);
 
   const overflow = Math.max(0, metrics.scrollWidth - metrics.innerWidth);
   if (overflow > 0) {
     throw new Error(
-      `[${label} @ ${width}px] Horizontal overflow detected: scrollWidth=${metrics.scrollWidth} > innerWidth=${metrics.innerWidth}`,
+      `[${label} @ ${width}px] Horizontal overflow: scrollWidth=${metrics.scrollWidth} > innerWidth=${metrics.innerWidth}`,
+    );
+  }
+  if (!metrics.logoLoaded) {
+    throw new Error(`[${label} @ ${width}px] Brand logo did not load (naturalWidth=${metrics.logoWidth})`);
+  }
+  if (metrics.foundJargon.length > 0) {
+    throw new Error(
+      `[${label} @ ${width}px] Developer jargon leaked into visible DOM: ${JSON.stringify(metrics.foundJargon)}`,
     );
   }
   if (metrics.darkBoxes.length > 0) {
     throw new Error(`[${label} @ ${width}px] Dark boxes detected: ${JSON.stringify(metrics.darkBoxes)}`);
   }
-  return { label, width, overflow, bodyBg: metrics.bodyBg };
+  return { label, width, overflow, logoWidth: metrics.logoWidth };
 }
 
 async function verifyViewport(browser, width, height, simulateWord) {
@@ -77,17 +114,34 @@ async function verifyViewport(browser, width, height, simulateWord) {
 
   if (simulateWord) {
     await page.addInitScript(() => {
-      window.Office = { context: { host: "Word" } };
+      window.__wordJumpCalls = [];
+      window.Office = {
+        context: {
+          host: "Word",
+          requirements: { isSetSupported: () => true },
+        },
+      };
       window.Word = {
         run: async (cb) =>
           cb({
             document: {
               getSelection: () => ({
-                text: "ATTORNEY-CLIENT PRIVILEGED draft paragraph with [CITE].",
+                text: "Section 1. Motion paragraph requiring [CITE] verification.",
                 load: () => {},
               }),
               body: {
                 text: "Active Word document body with [CITE] placeholder.",
+                paragraphs: {
+                  items: [
+                    { text: "Section 1. Definitions.", getRange: () => ({ select: () => { window.__wordJumpCalls.push(1); }, font: {}, insertComment: () => {} }) },
+                    { text: "Section 2. Authority.", getRange: () => ({ select: () => { window.__wordJumpCalls.push(2); }, font: {}, insertComment: () => {} }) },
+                    { text: "Section 3. Unverified [CITE].", getRange: () => ({ select: () => { window.__wordJumpCalls.push(3); }, font: {}, insertComment: () => {} }) },
+                    { text: "Section 4. Indemnification.", getRange: () => ({ select: () => { window.__wordJumpCalls.push(4); }, font: {}, insertComment: () => {} }) },
+                    { text: "Section 5. Exposure.", getRange: () => ({ select: () => { window.__wordJumpCalls.push(5); }, font: {}, insertComment: () => {} }) },
+                    { text: "Section 6. Waiver.", getRange: () => ({ select: () => { window.__wordJumpCalls.push(6); }, font: {}, insertComment: () => {} }) },
+                  ],
+                  load: () => {},
+                },
                 load: () => {},
                 insertParagraph: () => ({ font: {} }),
               },
@@ -107,7 +161,7 @@ async function verifyViewport(browser, width, height, simulateWord) {
 
   const checks = [];
   await page.goto(BASE_URL, { waitUntil: "networkidle" });
-  await page.waitForSelector('[data-testid="view-workflow"]');
+  await page.waitForSelector('[data-testid="view-review"]');
 
   if (simulateWord) {
     const badgeText = await page.locator(".chip-accent").innerText();
@@ -116,38 +170,57 @@ async function verifyViewport(browser, width, height, simulateWord) {
     }
   }
 
-  // View 1: Workflow & Pre-Check
-  await page.click('[data-testid="btn-precheck"]');
-  await page.waitForSelector('[data-testid="precheck-panel"]');
-  checks.push(await assertNoOverflowAndLightTheme(page, "workflow", width));
-
-  // View 2: Live Governance & Trace (BLOCK + BrainHarness repair trace)
-  await page.click('[data-testid="run-scenario-filing_unverified_cite"]');
-  await page.waitForSelector('[data-testid="view-governance"]');
-  await page.waitForSelector('[data-testid="repair-trace"]');
-  const blockBadge = await page.locator('[data-testid="verdict-badge"]').innerText();
-  if (blockBadge.trim() !== "BLOCK") {
-    throw new Error(`Expected BLOCK verdict, got ${blockBadge}`);
+  // View 1: Quick Scan on pre-loaded Multi-Section Sample Brief & 1-click Jump to Paragraph
+  await page.click('[data-testid="btn-quick-scan"]');
+  await page.waitForSelector('[data-testid="quick-scan-panel"]');
+  await page.click('[data-testid="jump-para-4"]');
+  const para4Highlighted = await page.locator('[data-testid="doc-para-4"]').getAttribute("data-highlighted");
+  const para1Highlighted = await page.locator('[data-testid="doc-para-1"]').getAttribute("data-highlighted");
+  if (para4Highlighted !== "true" || para1Highlighted !== "true") {
+    throw new Error(
+      `Expected cross-clause Jump to highlight paragraphs 1 and 4, got p1=${para1Highlighted} p4=${para4Highlighted}`,
+    );
   }
-  checks.push(await assertNoOverflowAndLightTheme(page, "governance-block", width));
+  if (simulateWord) {
+    const jumped = await page.evaluate(() => window.__wordJumpCalls || []);
+    if (!jumped.includes(4)) {
+      throw new Error(`Expected Word.run jump to paragraph 4, got ${JSON.stringify(jumped)}`);
+    }
+  }
+  checks.push(await assertCleanLayoutAndCopy(page, "document-review-jump", width));
 
-  // Switch back and evaluate ALLOW scenario to inspect verified Schema V5 certificate
-  await page.click('[data-testid="tab-workflow"]');
+  // View 2: Full Check (BLOCK + Suggested Fixes + expandable Verification Certificate)
+  await page.click('[data-testid="run-scenario-filing_unverified_cite"]');
+  await page.waitForSelector('[data-testid="view-findings"]');
+  await page.waitForSelector('[data-testid="suggested-fixes-panel"]');
+  const blockLabel = (await page.locator('[data-testid="verdict-badge"]').innerText()).trim();
+  if (blockLabel !== "Blocked: Action Needed") {
+    throw new Error(`Expected 'Blocked: Action Needed', got '${blockLabel}'`);
+  }
+  checks.push(await assertCleanLayoutAndCopy(page, "findings-blocked", width));
+
+  // Expand Verification Certificate cleanly
+  await page.click('[data-testid="toggle-certificate"]');
+  await page.waitForSelector('[data-testid="certificate-panel"]');
+  checks.push(await assertCleanLayoutAndCopy(page, "findings-certificate", width));
+
+  // Full Check ALLOW scenario
+  await page.click('[data-testid="tab-review"]');
   await page.waitForSelector('[data-testid="run-scenario-filing_verified_brief"]');
   await page.click('[data-testid="run-scenario-filing_verified_brief"]');
-  await page.waitForSelector('[data-testid="view-governance"]');
-  const allowBadge = await page.locator('[data-testid="verdict-badge"]').innerText();
-  if (allowBadge.trim() !== "ALLOW") {
-    throw new Error(`Expected ALLOW verdict, got ${allowBadge}`);
+  await page.waitForSelector('[data-testid="view-findings"]');
+  const allowLabel = (await page.locator('[data-testid="verdict-badge"]').innerText()).trim();
+  if (allowLabel !== "Ready for Review") {
+    throw new Error(`Expected 'Ready for Review', got '${allowLabel}'`);
   }
-  checks.push(await assertNoOverflowAndLightTheme(page, "governance-allow", width));
+  checks.push(await assertCleanLayoutAndCopy(page, "findings-ready", width));
 
-  // View 3: Audit Ledger & Shadow Report
-  await page.click('[data-testid="tab-audit"]');
-  await page.waitForSelector('[data-testid="view-audit"]');
+  // View 3: Compliance Record
+  await page.click('[data-testid="tab-record"]');
+  await page.waitForSelector('[data-testid="view-record"]');
   await page.waitForSelector('[data-testid="audit-entry"]');
   await page.waitForSelector('[data-testid="shadow-card"]');
-  checks.push(await assertNoOverflowAndLightTheme(page, "audit-shadow", width));
+  checks.push(await assertCleanLayoutAndCopy(page, "compliance-record", width));
 
   if (consoleErrors.length > 0 || pageErrors.length > 0) {
     throw new Error(

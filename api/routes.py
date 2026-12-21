@@ -17,6 +17,7 @@ class PrecheckRequest(BaseModel):
     text: str = Field(default="", max_length=60000)
     fields: dict[str, Any] | None = None
     known_confidential_terms: list[str] = Field(default_factory=list, max_length=32)
+    verify_citations: bool = False
 
 
 class EvaluateRequest(BaseModel):
@@ -29,6 +30,7 @@ class EvaluateRequest(BaseModel):
     has_counsel_signoff: bool = False
     has_client_authority: bool = False
     include_repair_trace: bool = False
+    verify_citations: bool = False
 
 
 def build_workbench_router(service: LegalWorkbenchService) -> APIRouter:
@@ -41,6 +43,7 @@ def build_workbench_router(service: LegalWorkbenchService) -> APIRouter:
             text=body.text,
             fields=body.fields,
             known_confidential_terms=body.known_confidential_terms,
+            verify_citations_live=body.verify_citations,
         )
 
     @router.post("/evaluate")
@@ -54,6 +57,7 @@ def build_workbench_router(service: LegalWorkbenchService) -> APIRouter:
                 has_counsel_signoff=body.has_counsel_signoff,
                 has_client_authority=body.has_client_authority,
                 include_repair_trace=body.include_repair_trace,
+                verify_citations_live=body.verify_citations,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None

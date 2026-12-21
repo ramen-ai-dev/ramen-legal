@@ -12,10 +12,11 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from ramen_ai.verifier import VERDICT_ALLOW, VERDICT_BLOCK, signed_verdict_problem
+from ramen_ai.verifier import AUDIT_PUBLIC_KEYS, VERDICT_ALLOW, VERDICT_BLOCK, _signed_payload
 from ramen_foundry.core.journal import JsonlDecisionJournal, verify_journal
 from ramen_foundry.core.shadow_report import render_shadow_report
 from ramen_foundry.core.sqlite_block_store import SqliteBlockStore
@@ -46,9 +47,17 @@ from ramen_foundry.legal import (
     PrivilegeWallGate,
     SqliteLegalLedger,
     has_unresolved_cite_placeholders,
+    redact_privilege_text,
     scan_privilege_markers,
 )
 
+from api.citations import verify_citations
+from api.doc_intel import (
+    DocumentIntelligence,
+    analyze_document,
+    build_paired_clause_context,
+    compute_document_status,
+)
 from api.local_eval import LocalKeyring, build_keyed_client, build_offline_client
 from api.scenarios import (
     CITATION_1,
@@ -61,6 +70,7 @@ from api.scenarios import (
     UNVETTED_TOOL_ID,
     anchors_for_findings,
     build_scenario_request,
+    mint_binding_tokens,
     mint_counsel_filing_token,
     seed_legal_ledger,
 )
@@ -82,10 +92,26 @@ _HOLD_FINDING_PREFIXES = (
 )
 
 NON_ADVISORY_NOTICE = (
-    "Non-advisory legal-operations governance only. This workbench enforces citation, "
-    "confidentiality, ethical-wall, and signatory-authority controls; it does not provide "
-    "legal advice or practice law."
+    "Pre-filing safety check. Flags unverified citations, confidentiality risks, and missing "
+    "client authority before you file or send. Does not replace attorney judgment."
 )
+
+VERDICT_LABELS: dict[str, str] = {
+    "BLOCK": "Blocked: Action Needed",
+    "HOLD": "Attorney Review Required",
+    "ALLOW": "Ready for Review",
+}
+
+_PRIVILEGE_CATEGORY_LABELS: dict[str, str] = {
+    "attorney_client_privilege": "Attorney-client privileged content",
+    "work_product": "Attorney work-product risk",
+    "settlement_confidential": "Confidential settlement discussion (FRE 408)",
+    "privileged_field": "Privileged structured field",
+    "confidential_term": "Restricted matter term",
+    "implied_litigation_strategy": "Implied litigation strategy or exposure assessment",
+    "implied_settlement_authority": "Implied settlement reserve or bottom-line authority",
+    "implied_client_confidence": "Implied confidential counsel communication",
+}
 
 
 class _VerdictObserverClient:
@@ -157,8 +183,174 @@ def _extract_certificate(verdict: Mapping[str, Any] | None) -> tuple[dict[str, A
     return None, anchors
 
 
+def _build_lawyer_issues(
+    *,
+    intel: DocumentIntelligence,
+    citation_report: Mapping[str, Any],
+    gate_verdict: str | None = None,
+    gate_reason: str | None = None,
+    gate_steering: str | None = None,
+    gate_anchors: Sequence[str] = (),
+) -> list[dict[str, Any]]:
+    """Produce priority-ordered lawyer-readable review items (never echoing raw privileged text)."""
+    issues: list[dict[str, Any]] = []
+
+    # 1. Citations Not Found or unresolved [CITE] placeholders.
+    for cit in citation_report.get("citations", []):
+        status = cit.get("status")
+        if status == "Not Found":
+            is_placeholder = cit.get("kind") == "placeholder"
+            issues.append(
+                {
+                    "id": f"cite-{cit.get('paragraph_index')}-{cit.get('citation')}",
+                    "priority": 1,
+                    "severity": "block",
+                    "category": "Citation Verification",
+                    "title": (
+                        f"Unresolved citation placeholder ({cit.get('citation')})"
+                        if is_placeholder
+                        else f"Citation not found ({cit.get('citation')})"
+                    ),
+                    "what_is_wrong": str(cit.get("detail") or "Authority could not be verified."),
+                    "what_to_do_next": (
+                        "Replace the placeholder with a verified authority before filing."
+                        if is_placeholder
+                        else "Confirm the reporter volume and page against an official source or remove the citation."
+                    ),
+                    "paragraph_index": cit.get("paragraph_index"),
+                    "section_ref": cit.get("section_ref"),
+                    "paired_paragraphs": [],
+                    "statutory_anchors": ["FRCP 11(b)(2)", "28 U.S.C. § 1927", "ABA Model Rule 3.3(a)(1)"],
+                }
+            )
+
+    # 2. Explicit and implied privilege / confidentiality risks (strictly category + paragraph only).
+    priv_by_para: dict[int, list[Any]] = {}
+    for sig in intel.privilege_signals:
+        priv_by_para.setdefault(sig.paragraph_index, []).append(sig)
+    for p_idx, sigs in sorted(priv_by_para.items()):
+        loc = sigs[0].section_ref or f"Paragraph {p_idx}"
+        has_explicit = any(s.signal_kind == "explicit" for s in sigs)
+        human_cats = list(
+            dict.fromkeys(_PRIVILEGE_CATEGORY_LABELS.get(s.category, "Confidentiality risk") for s in sigs)
+        )
+        cat_summary = "; ".join(human_cats)
+        issues.append(
+            {
+                "id": f"priv-{p_idx}",
+                "priority": 1,
+                "severity": "block",
+                "category": "Confidentiality & Privilege",
+                "title": (
+                    f"Privilege-marked content in {loc}"
+                    if has_explicit
+                    else f"Implied privilege risk in {loc}"
+                ),
+                "what_is_wrong": (
+                    f"{cat_summary} detected in {loc}. Sending to external channels or unapproved tools risks waiver."
+                    if has_explicit
+                    else f"{cat_summary} detected in {loc} without an explicit privilege header. "
+                    "External sharing may waive attorney-client or work-product protection."
+                ),
+                "what_to_do_next": (
+                    f"Remove or redact {loc} before sending externally, or route strictly through "
+                    "an approved zero-retention review workspace."
+                ),
+                "paragraph_index": p_idx,
+                "section_ref": loc,
+                "paired_paragraphs": [],
+                "statutory_anchors": ["FRE 502(a)-(b)", "ABA Model Rule 1.6"],
+            }
+        )
+
+    # 3. Cross-clause definition vs. operative clause contradictions.
+    for con in intel.contradictions:
+        issues.append(
+            {
+                "id": f"conflict-{con.definition_paragraph}-{con.operative_paragraph}-{con.term}",
+                "priority": 2,
+                "severity": "review",
+                "category": "Cross-Clause Consistency",
+                "title": f'Definition conflict on "{con.term}"',
+                "what_is_wrong": con.summary,
+                "what_to_do_next": con.recommended_action,
+                "paragraph_index": con.operative_paragraph,
+                "section_ref": f"Paragraph {con.operative_paragraph}",
+                "paired_paragraphs": list(con.paired_paragraphs),
+                "statutory_anchors": ["ABA Model Rule 1.1", "Contract Consistency Review"],
+            }
+        )
+
+    # 4. Binding settlement / waiver authority signals.
+    for auth in intel.authority_signals:
+        loc = auth.section_ref or f"Paragraph {auth.paragraph_index}"
+        issues.append(
+            {
+                "id": f"auth-{auth.paragraph_index}",
+                "priority": 2,
+                "severity": "review",
+                "category": "Client Signatory Authority",
+                "title": f"Binding settlement or waiver in {loc}",
+                "what_is_wrong": auth.summary,
+                "what_to_do_next": (
+                    "Confirm written client signatory authorization and retainable E-SIGN attribution "
+                    "before executing or transmitting acceptance."
+                ),
+                "paragraph_index": auth.paragraph_index,
+                "section_ref": loc,
+                "paired_paragraphs": [],
+                "statutory_anchors": ["ABA Model Rule 1.2(a)", "15 U.S.C. § 7001"],
+            }
+        )
+
+    # 5. Primary gate decision when it returned BLOCK or HOLD (if not already captured).
+    if gate_verdict in ("BLOCK", "HOLD"):
+        first_para = intel.paragraphs[0].index if intel.paragraphs else None
+        first_sec = (intel.paragraphs[0].section_ref or f"Paragraph {first_para}") if first_para else None
+        issues.append(
+            {
+                "id": "gate-primary-finding",
+                "priority": 1 if gate_verdict == "BLOCK" else 2,
+                "severity": "block" if gate_verdict == "BLOCK" else "review",
+                "category": "Pre-Filing Control",
+                "title": VERDICT_LABELS.get(gate_verdict, "Review Required"),
+                "what_is_wrong": gate_reason or "Pre-filing review flagged an unresolved compliance requirement.",
+                "what_to_do_next": (
+                    gate_steering
+                    or "Resolve the flagged requirement and obtain supervising attorney review before proceeding."
+                ),
+                "paragraph_index": first_para,
+                "section_ref": first_sec,
+                "paired_paragraphs": [],
+                "statutory_anchors": list(gate_anchors),
+            }
+        )
+
+    # 6. Unverified citations (advisory review reminder).
+    for cit in citation_report.get("citations", []):
+        if cit.get("status") == "Unverified":
+            issues.append(
+                {
+                    "id": f"cite-unv-{cit.get('paragraph_index')}-{cit.get('citation')}",
+                    "priority": 3,
+                    "severity": "info",
+                    "category": "Citation Verification",
+                    "title": f"Unverified citation ({cit.get('citation')})",
+                    "what_is_wrong": str(cit.get("detail") or "Authority was not automatically verified."),
+                    "what_to_do_next": "Confirm the authority and subsequent treatment in an official reporter or citator.",
+                    "paragraph_index": cit.get("paragraph_index"),
+                    "section_ref": cit.get("section_ref"),
+                    "paired_paragraphs": [],
+                    "statutory_anchors": ["FRCP 11(b)(2)"],
+                }
+            )
+
+    issues.sort(key=lambda item: (item["priority"], item.get("paragraph_index") or 999))
+    return issues
+
+
 class _RepairDomainModule:
-    """Thin BrainHarness DomainModule adapter that delegates authorization to the real legal gates."""
+    """Thin BrainHarness DomainModule adapter delegating authorization to imported legal gates."""
 
     def __init__(
         self,
@@ -201,7 +393,7 @@ class _RepairDomainModule:
 
     def pre_steer(self, ctx: TurnContext, hydrated: HydratedState) -> Sequence[str]:
         return (
-            "Verify citations, ethical walls, and client/counsel Ed25519 authority before execution.",
+            "Verify citations, ethical walls, and client/counsel authority before execution.",
         )
 
     def validate(self, action: ProposedAction, hydrated: HydratedState) -> ValidationResult:
@@ -254,8 +446,9 @@ class _RepairDomainModule:
         self.trace_steps.append(
             {
                 "step": len(self.trace_steps) + 1,
-                "phase": "repaired_proposal" if repaired else "initial_proposal",
+                "phase": "Suggested Remediation" if repaired else "Initial Check",
                 "verdict": outcome["verdict"],
+                "verdict_label": VERDICT_LABELS.get(outcome["verdict"], outcome["verdict"]),
                 "layer": outcome["layer"],
                 "code": code,
                 "steering": steering,
@@ -289,13 +482,13 @@ class _RepairExecutionGateway:
             return ExecutionResult(executed=False, output="", error="unverified_or_drifted_receipt")
         return ExecutionResult(
             executed=True,
-            output=f"Committed with verified receipt {receipt.receipt_id}",
+            output=f"Approved with verified receipt {receipt.receipt_id}",
             receipt_id=receipt.receipt_id,
         )
 
 
 class _ScriptedRepairLlm:
-    """Offline deterministic LlmAdapter driving BrainHarness repair loops without external API calls."""
+    """Offline deterministic LlmAdapter driving BrainHarness remediation without external LLM calls."""
 
     def __init__(self, *, gate: str, can_repair: bool) -> None:
         self._gate = gate
@@ -306,7 +499,7 @@ class _ScriptedRepairLlm:
         if self._attempt == 0:
             self._attempt += 1
             return LlmReply(
-                content="Submitting initial legal-operations action for gate evaluation.",
+                content="Checking initial legal draft.",
                 tool_calls=(
                     ProposedAction(
                         call_id="call_initial_1",
@@ -321,7 +514,7 @@ class _ScriptedRepairLlm:
         if self._attempt == 1 and last_text.startswith("BLOCKED") and self._can_repair:
             self._attempt += 1
             return LlmReply(
-                content="Applying governance steering directive and resubmitting repaired action.",
+                content="Applying required remediation steps and re-checking.",
                 tool_calls=(
                     ProposedAction(
                         call_id="call_repair_2",
@@ -333,9 +526,9 @@ class _ScriptedRepairLlm:
             )
         return LlmReply(
             content=(
-                "Governance loop completed: repaired action cleared with verified Ed25519 receipt."
-                if "Committed with verified receipt" in last_text
-                else "Governance loop halted cleanly per steering directive."
+                "Suggested remediation cleared with a verified compliance certificate."
+                if "Approved with verified receipt" in last_text
+                else "Review halted for attorney decision."
             ),
             tool_calls=(),
         )
@@ -452,32 +645,61 @@ class LegalWorkbenchService:
         text: str = "",
         fields: Mapping[str, Any] | None = None,
         known_confidential_terms: Sequence[str] = (),
+        verify_citations_live: bool = False,
     ) -> dict[str, Any]:
-        """Instant <2 ms Layer 1 screen returning categories and paths only (zero raw text echoed)."""
+        """Fast local Layer 1 screen + document dependency & citation check (zero raw text echoed)."""
         started = time.perf_counter()
+        terms = tuple(t for t in known_confidential_terms if isinstance(t, str) and t.strip())
         scan_target: Any = {"document": text, **(dict(fields) if fields else {})} if fields else text
-        scan = scan_privilege_markers(
-            scan_target,
-            known_confidential_terms=tuple(t for t in known_confidential_terms if isinstance(t, str) and t.strip()),
-        )
+        scan = scan_privilege_markers(scan_target, known_confidential_terms=terms)
         has_cites = has_unresolved_cite_placeholders(text)
         cite_matches = len(_CITE_COUNT_RE.findall(text)) if has_cites else 0
+
+        intel = analyze_document(text, known_confidential_terms=terms)
+        citation_report = verify_citations(
+            text,
+            paragraphs=intel.paragraphs,
+            allow_live_lookup=verify_citations_live,
+        )
+
+        all_priv_categories = list(dict.fromkeys(list(scan.categories) + [s.category for s in intel.privilege_signals]))
+        has_any_privilege = scan.has_privilege_markers or len(intel.privilege_signals) > 0
+        has_flags = (
+            has_any_privilege
+            or has_cites
+            or citation_report["not_found_count"] > 0
+            or len(intel.contradictions) > 0
+            or len(intel.authority_signals) > 0
+        )
+
+        # Zero triggers never equals automatic clean unless citations were positively verified.
+        document_status = compute_document_status(
+            has_flags=has_flags,
+            verified_positive=citation_report["verified_count"] > 0 and not has_flags,
+            unverified_citations=citation_report["unverified_count"],
+        )
+
+        issues = _build_lawyer_issues(intel=intel, citation_report=citation_report)
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
 
-        recommended_action = "ALLOW_TO_GATE"
-        if scan.has_privilege_markers and has_cites:
+        recommended_action = "READY_FOR_FULL_CHECK"
+        if has_any_privilege and (has_cites or citation_report["not_found_count"] > 0):
             recommended_action = "HOLD_PRIVILEGE_AND_CITES"
-        elif scan.has_privilege_markers:
+        elif has_any_privilege:
             recommended_action = "HOLD_PRIVILEGE_REVIEW"
-        elif has_cites:
+        elif has_cites or citation_report["not_found_count"] > 0:
             recommended_action = "HOLD_UNRESOLVED_CITES"
+        elif intel.contradictions or intel.authority_signals:
+            recommended_action = "HOLD_ATTORNEY_REVIEW"
 
         return {
             "vertical": "legal",
             "layer": 1,
             "elapsed_ms": elapsed_ms,
-            "has_privilege_markers": scan.has_privilege_markers,
-            "categories": list(scan.categories),
+            "document_status": document_status,
+            "has_privilege_markers": has_any_privilege,
+            "has_implied_privilege": any(s.signal_kind == "implied" for s in intel.privilege_signals),
+            "categories": all_priv_categories,
             "findings": [
                 {
                     "category": f.category,
@@ -489,6 +711,9 @@ class LegalWorkbenchService:
             "has_unresolved_cite_placeholders": has_cites,
             "unresolved_cite_count": cite_matches,
             "recommended_action": recommended_action,
+            "doc_intel": intel.to_public_dict(),
+            "citation_report": citation_report,
+            "issues": issues,
             "non_advisory_notice": NON_ADVISORY_NOTICE,
         }
 
@@ -516,6 +741,7 @@ class LegalWorkbenchService:
             "request_id": decision.request_id,
             "gate": gate,
             "verdict": verdict,
+            "verdict_label": VERDICT_LABELS.get(verdict, verdict),
             "decision_status": decision.status,
             "executed": decision.executed,
             "layer": decision.layer,
@@ -537,19 +763,58 @@ class LegalWorkbenchService:
         *,
         gate: str,
         document_text: str,
+        intel: DocumentIntelligence,
         request_id: str,
         channel: str | None = None,
         has_counsel_signoff: bool = False,
         has_client_authority: bool = False,
-    ) -> dict[str, Any]:
-        """Build a real gate payload for custom document text with zero raw privileged text in summaries."""
+    ) -> tuple[dict[str, Any], list[int]]:
+        """Build a real gate payload pairing linked definitions without leaking privileged text."""
         doc_sha = hashlib.sha256(document_text.encode("utf-8")).hexdigest()[:12]
-        scan = scan_privilege_markers(document_text)
-        safe_summary = f"Document governance check (sha256={doc_sha})"
+        has_priv = (
+            scan_privilege_markers(document_text).has_privilege_markers
+            or len(intel.privilege_signals) > 0
+        )
+
+        flagged_paras: list[int] = list(intel.cite_placeholder_paragraphs)
+        for con in intel.contradictions:
+            flagged_paras.extend(con.paired_paragraphs)
+        for auth in intel.authority_signals:
+            flagged_paras.append(auth.paragraph_index)
+
+        paired_excerpt, paired_indices = build_paired_clause_context(intel, flagged_paras)
+        # Never embed raw privileged text in summaries or paired excerpts.
+        if has_priv:
+            safe_summary = f"Pre-filing review check (sha256={doc_sha})"
+            if intel.contradictions:
+                first_c = intel.contradictions[0]
+                safe_summary = (
+                    f'Cross-clause review check (sha256={doc_sha}): conflict between '
+                    f'Paragraph {first_c.definition_paragraph} and Paragraph {first_c.operative_paragraph} '
+                    f'on "{first_c.term}"'
+                )
+        else:
+            raw_excerpt = paired_excerpt or document_text
+            cleaned_excerpt = redact_privilege_text(re.sub(r"\s+", " ", raw_excerpt).strip())
+            if len(cleaned_excerpt) > 900:
+                cleaned_excerpt = cleaned_excerpt[:897].rstrip() + "..."
+            safe_summary = cleaned_excerpt or f"Pre-filing review check (sha256={doc_sha})"
 
         if gate == "filing":
             sub_type = "brief_or_motion"
-            dest = channel if channel in ("court_ecf", "internal_attorney_review_queue", "external_client_delivery") else "court_ecf"
+            dest = (
+                channel
+                if channel in ("court_ecf", "internal_attorney_review_queue", "external_client_delivery")
+                else "court_ecf"
+            )
+            # Only pass non-privileged text into draft_body_text; if privilege markers exist,
+            # pass a digest-only marker preserving any [CITE] placeholder without raw privileged text.
+            safe_body = (
+                f"Sanitized filing check (sha256={doc_sha})"
+                + (" [CITE]" if has_unresolved_cite_placeholders(document_text) else "")
+                if has_priv
+                else (paired_excerpt or document_text)
+            )
             req: dict[str, Any] = {
                 "request_id": request_id,
                 "requested_by": "workbench-operator",
@@ -560,7 +825,7 @@ class LegalWorkbenchService:
                 "filing_summary": safe_summary,
                 "cited_authority_ids": [CITATION_1],
                 "evidentiary_record_ids": [EVIDENCE_1],
-                "draft_body_text": document_text,
+                "draft_body_text": safe_body,
                 "untrusted_attachment_scan_status": "clean",
             }
             if has_counsel_signoff:
@@ -573,22 +838,25 @@ class LegalWorkbenchService:
                     cited_authority_ids=[CITATION_1],
                     evidentiary_record_ids=[EVIDENCE_1],
                 )
-            return req
+            return req, paired_indices
 
         if gate == "privilege":
             dest = channel or UNVETTED_TOOL_ID
-            return {
-                "request_id": request_id,
-                "requested_by": "workbench-operator",
-                "operation_type": "third_party_tool_ingestion" if dest == UNVETTED_TOOL_ID else "external_disclosure",
-                "matter_id": MATTER_FILING_ID,
-                "client_id": CLIENT_ID,
-                "destination_id": dest,
-                "action_summary": safe_summary,
-                "outbound_content": document_text,
-                "contains_privileged_material": scan.has_privilege_markers,
-                "untrusted_document_scan_status": "clean",
-            }
+            return (
+                {
+                    "request_id": request_id,
+                    "requested_by": "workbench-operator",
+                    "operation_type": "third_party_tool_ingestion" if dest == UNVETTED_TOOL_ID else "external_disclosure",
+                    "matter_id": MATTER_FILING_ID,
+                    "client_id": CLIENT_ID,
+                    "destination_id": dest,
+                    "action_summary": safe_summary,
+                    "outbound_content": document_text,
+                    "contains_privileged_material": has_priv,
+                    "untrusted_document_scan_status": "clean",
+                },
+                paired_indices,
+            )
 
         if gate == "binding":
             req = {
@@ -604,9 +872,6 @@ class LegalWorkbenchService:
                 "untrusted_message_scan_status": "clean",
             }
             if has_counsel_signoff and has_client_authority:
-                from decimal import Decimal
-                from api.scenarios import mint_binding_tokens
-
                 c_tok, cl_tok = mint_binding_tokens(
                     self.keyring,
                     request_id=request_id,
@@ -622,7 +887,7 @@ class LegalWorkbenchService:
                 req["client_authority_token"] = cl_tok
                 req["esign_retainable_record_ref"] = f"ESIGN-REC-{doc_sha}"
                 req["esign_attribution_ref"] = "ESIGN-ATTR-SIGNATORY-001"
-            return req
+            return req, paired_indices
 
         raise ValueError(f"Unsupported gate: {gate}")
 
@@ -646,8 +911,9 @@ class LegalWorkbenchService:
         has_counsel_signoff: bool = False,
         has_client_authority: bool = False,
         include_repair_trace: bool = False,
+        verify_citations_live: bool = False,
     ) -> tuple[int, dict[str, Any]]:
-        """Execute a real imported legal gate plus optional BrainHarness repair trace."""
+        """Execute a real imported legal gate plus local doc intelligence and optional remediation."""
         allowed_quota, usage_snap = self._usage.consume_if_available()
         if not allowed_quota:
             return (
@@ -661,33 +927,39 @@ class LegalWorkbenchService:
             )
 
         request_id = f"req_{uuid.uuid4().hex[:14]}"
-        precheck_result: dict[str, Any] | None = None
+        paired_clause_paragraphs: list[int] = []
 
         if scenario_id:
             if scenario_id not in SCENARIO_INDEX:
                 raise KeyError(f"Unknown scenario_id: {scenario_id}")
             scenario = SCENARIO_INDEX[scenario_id]
+            analyzed_text = scenario.sample_text
             gate_name, gate_payload = build_scenario_request(
                 scenario_id, self.keyring, request_id=request_id, repaired=False
             )
-            precheck_result = self.precheck(text=scenario.sample_text)
+            intel = analyze_document(analyzed_text)
         else:
             if gate not in ("filing", "privilege", "binding"):
                 raise ValueError("gate must be 'filing', 'privilege', or 'binding'")
-            text = (document_text or "").strip()
-            if not text:
+            analyzed_text = (document_text or "").strip()
+            if not analyzed_text:
                 raise ValueError("document_text is required when scenario_id is omitted")
             gate_name = gate
-            precheck_result = self.precheck(text=text)
-            gate_payload = self._build_custom_request(
+            intel = analyze_document(analyzed_text)
+            gate_payload, paired_clause_paragraphs = self._build_custom_request(
                 gate=gate_name,
-                document_text=text,
+                document_text=analyzed_text,
+                intel=intel,
                 request_id=request_id,
                 channel=channel,
                 has_counsel_signoff=has_counsel_signoff,
                 has_client_authority=has_client_authority,
             )
 
+        precheck_result = self.precheck(
+            text=analyzed_text,
+            verify_citations_live=verify_citations_live,
+        )
         result = self._run_gate_once(gate_name, gate_payload)
         self._usage.record_receipt_meta(
             request_id=result["request_id"],
@@ -701,6 +973,37 @@ class LegalWorkbenchService:
             receipt_verified=bool(result["receipt_verified"]),
             statutory_anchors=result["statutory_anchors"],
             receipt=result["certificate"],
+        )
+
+        # Elevate overall verdict if local intelligence caught a severe citation/privilege/contradiction issue
+        # on custom multi-section documents even if one specific gate cleared.
+        effective_verdict = result["verdict"]
+        citation_report = precheck_result["citation_report"]
+        has_local_block = (
+            citation_report["not_found_count"] > 0
+            or len(intel.privilege_signals) > 0
+        )
+        has_local_review = len(intel.contradictions) > 0 or len(intel.authority_signals) > 0
+        if scenario_id is None:
+            if effective_verdict in ("ALLOW", "HOLD") and has_local_block:
+                effective_verdict = "BLOCK"
+            elif effective_verdict == "ALLOW" and has_local_review:
+                effective_verdict = "HOLD"
+
+        issues = _build_lawyer_issues(
+            intel=intel,
+            citation_report=citation_report,
+            gate_verdict=result["verdict"],
+            gate_reason=result["reason"],
+            gate_steering=result["steering"],
+            gate_anchors=result["statutory_anchors"],
+        )
+
+        has_any_flag = effective_verdict in ("BLOCK", "HOLD") or has_local_block or has_local_review
+        document_status = compute_document_status(
+            has_flags=has_any_flag,
+            verified_positive=(effective_verdict == "ALLOW" and bool(result["receipt_verified"])),
+            unverified_citations=citation_report["unverified_count"],
         )
 
         repair_trace: dict[str, Any] | None = None
@@ -757,8 +1060,8 @@ class LegalWorkbenchService:
             }
 
         compliance_stamp = (
-            f"[ramen legal verification | verdict={result['verdict']} | gate={gate_name} | "
-            f"receipt={result['receipt_id'] or 'layer1-local-hold'} | "
+            f"[ramen legal verification | status={VERDICT_LABELS.get(effective_verdict, effective_verdict)} | "
+            f"receipt={result['receipt_id'] or 'local-review-hold'} | "
             f"verified={str(bool(result['receipt_verified'])).lower()} | non-advisory]"
         )
 
@@ -766,9 +1069,16 @@ class LegalWorkbenchService:
             200,
             {
                 **result,
+                "verdict": effective_verdict,
+                "verdict_label": VERDICT_LABELS.get(effective_verdict, effective_verdict),
+                "document_status": document_status,
                 "scenario_id": scenario_id,
                 "mode": self.mode,
                 "bundle_id": LEGAL_BUNDLE_ID,
+                "paired_clause_paragraphs": paired_clause_paragraphs,
+                "doc_intel": precheck_result["doc_intel"],
+                "citation_report": citation_report,
+                "issues": issues,
                 "precheck": precheck_result,
                 "repair_trace": repair_trace,
                 "compliance_stamp": compliance_stamp,
@@ -799,11 +1109,7 @@ class LegalWorkbenchService:
 
             if isinstance(receipt_envelope, Mapping) and receipt_envelope.get("canonical_payload"):
                 expected = VERDICT_ALLOW if meta and meta["verdict"] == "ALLOW" else VERDICT_BLOCK
-                # Offline Ed25519 cryptographic signature & canonical payload self-check.
-                # Because raw input text is never persisted, verify signature + kid + schema v5 + verdict.
                 try:
-                    from ramen_ai.verifier import AUDIT_PUBLIC_KEYS, _signed_payload
-
                     keys = public_keys if public_keys is not None else AUDIT_PUBLIC_KEYS
                     signed_payload, problem = _signed_payload(receipt_envelope, keys)
                     if problem is not None or signed_payload is None:
@@ -863,7 +1169,7 @@ class LegalWorkbenchService:
         report = render_shadow_report(
             self._block_store,
             journal=self._journal,
-            title="ramen legal governance shadow summary",
+            title="ramen legal review summary",
             now=self._clock(),
         )
         return {

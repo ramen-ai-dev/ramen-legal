@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError, VerticalWorkbenchClient, readBootPayload } from "./lib/apiClient";
-import { detectHost, readHostDocumentText } from "./lib/hostAdapter";
+import { detectHost, jumpToWordParagraph, readHostDocumentText } from "./lib/hostAdapter";
+import { FALLBACK_SAMPLE_DOCUMENT } from "./data/fallbackScenarios";
 import type {
   ActiveView,
   AuditResponse,
@@ -21,16 +22,19 @@ export function App() {
   const boot = useMemo(() => readBootPayload(), []);
   const client = useMemo(() => new VerticalWorkbenchClient(boot.token), [boot.token]);
   const host = useMemo(() => detectHost(), []);
+  const sampleDocument = boot.sampleDocument ?? FALLBACK_SAMPLE_DOCUMENT;
 
-  const [activeView, setActiveView] = useState<ActiveView>("workflow");
-  const [selectedScenarioId, setSelectedScenarioId] = useState<string | null>(
-    boot.scenarios[0]?.id ?? null,
-  );
-  const [gate, setGate] = useState<GateType>(boot.scenarios[0]?.gate ?? "filing");
-  const [documentText, setDocumentText] = useState<string>(boot.scenarios[0]?.sample_text ?? "");
-  const [includeRepairTrace, setIncludeRepairTrace] = useState<boolean>(true);
-  const [hasCounselSignoff, setHasCounselSignoff] = useState<boolean>(false);
-  const [hasClientAuthority, setHasClientAuthority] = useState<boolean>(false);
+  const [activeView, setActiveView] = useState<ActiveView>("review");
+  const [selectedScenarioId, setSelectedScenarioId] = useState<string | null>(sampleDocument.id);
+  const [gate, setGate] = useState<GateType>(sampleDocument.gate);
+  const [documentText, setDocumentText] = useState<string>(sampleDocument.text);
+  const [editorMode, setEditorMode] = useState<"preview" | "edit">("preview");
+  const [highlightedParagraphs, setHighlightedParagraphs] = useState<number[]>([]);
+
+  const [showSuggestedFixes, setShowSuggestedFixes] = useState<boolean>(true);
+  const [hasCounselApproval, setHasCounselApproval] = useState<boolean>(false);
+  const [hasClientApproval, setHasClientApproval] = useState<boolean>(false);
+  const [verifyCitationsOnline, setVerifyCitationsOnline] = useState<boolean>(false);
 
   const [precheck, setPrecheck] = useState<PrecheckResponse | null>(null);
   const [evaluation, setEvaluation] = useState<EvaluateResponse | null>(null);
@@ -42,7 +46,7 @@ export function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [hostStatus, setHostStatus] = useState<string | null>(null);
 
-  const refreshAuditAndShadow = useCallback(async () => {
+  const refreshComplianceRecord = useCallback(async () => {
     try {
       const [auditRes, shadowRes, usageRes] = await Promise.all([
         client.audit(),
@@ -60,27 +64,39 @@ export function App() {
   }, [client]);
 
   useEffect(() => {
-    void refreshAuditAndShadow();
-  }, [refreshAuditAndShadow]);
+    void refreshComplianceRecord();
+  }, [refreshComplianceRecord]);
+
+  const handleLoadSampleDocument = () => {
+    setSelectedScenarioId(sampleDocument.id);
+    setGate(sampleDocument.gate);
+    setDocumentText(sampleDocument.text);
+    setEditorMode("preview");
+    setHighlightedParagraphs([]);
+    setErrorMessage(null);
+    setHostStatus("Loaded Multi-Section Sample Brief with 5 embedded review catches.");
+  };
 
   const handleSelectScenario = (scenario: CuratedScenario) => {
     setSelectedScenarioId(scenario.id);
     setGate(scenario.gate);
     setDocumentText(scenario.sample_text);
+    setEditorMode("preview");
+    setHighlightedParagraphs([]);
     setErrorMessage(null);
-    setHostStatus(`Loaded scenario: ${scenario.title}`);
+    setHostStatus(`Loaded sample matter: ${scenario.title}`);
   };
 
-  const handleRunPrecheck = async (overrideText?: string) => {
+  const handleQuickScan = async (overrideText?: string) => {
     const text = (overrideText ?? documentText).trim();
     if (!text) return;
     setBusy(true);
     setErrorMessage(null);
     try {
-      const res = await client.precheck(text);
+      const res = await client.precheck(text, verifyCitationsOnline);
       setPrecheck(res);
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Pre-check failed.");
+      setErrorMessage(err instanceof Error ? err.message : "Quick scan failed.");
     } finally {
       setBusy(false);
     }
@@ -90,31 +106,35 @@ export function App() {
     setSelectedScenarioId(scenario.id);
     setGate(scenario.gate);
     setDocumentText(scenario.sample_text);
+    setHighlightedParagraphs([]);
     setBusy(true);
     setErrorMessage(null);
     try {
       const res = await client.evaluate({
         scenario_id: scenario.id,
-        include_repair_trace: includeRepairTrace && scenario.supports_repair,
+        include_repair_trace: showSuggestedFixes && scenario.supports_repair,
+        verify_citations: verifyCitationsOnline,
       });
       setEvaluation(res);
       setPrecheck(res.precheck);
       setUsage(res.usage);
-      setActiveView("governance");
-      await refreshAuditAndShadow();
+      setActiveView("findings");
+      await refreshComplianceRecord();
     } catch (err) {
       if (err instanceof ApiError && err.status === 429) {
-        setErrorMessage("Monthly freemium limit reached (20 / 20). Upgrade to Enterprise for unlimited checks.");
-        await refreshAuditAndShadow();
+        setErrorMessage(
+          "Monthly allowance reached (20 / 20 checks). Contact sales or upgrade for unlimited reviews.",
+        );
+        await refreshComplianceRecord();
       } else {
-        setErrorMessage(err instanceof Error ? err.message : "Evaluation failed.");
+        setErrorMessage(err instanceof Error ? err.message : "Full review check failed.");
       }
     } finally {
       setBusy(false);
     }
   };
 
-  const handleEvaluateCustom = async () => {
+  const handleRunFullCheck = async () => {
     const text = documentText.trim();
     if (!text) return;
     setBusy(true);
@@ -123,21 +143,24 @@ export function App() {
       const res = await client.evaluate({
         gate,
         document_text: text,
-        has_counsel_signoff: hasCounselSignoff,
-        has_client_authority: hasClientAuthority,
-        include_repair_trace: includeRepairTrace,
+        has_counsel_signoff: hasCounselApproval,
+        has_client_authority: hasClientApproval,
+        include_repair_trace: showSuggestedFixes,
+        verify_citations: verifyCitationsOnline,
       });
       setEvaluation(res);
       setPrecheck(res.precheck);
       setUsage(res.usage);
-      setActiveView("governance");
-      await refreshAuditAndShadow();
+      setActiveView("findings");
+      await refreshComplianceRecord();
     } catch (err) {
       if (err instanceof ApiError && err.status === 429) {
-        setErrorMessage("Monthly freemium limit reached (20 / 20). Upgrade to Enterprise for unlimited checks.");
-        await refreshAuditAndShadow();
+        setErrorMessage(
+          "Monthly allowance reached (20 / 20 checks). Contact sales or upgrade for unlimited reviews.",
+        );
+        await refreshComplianceRecord();
       } else {
-        setErrorMessage(err instanceof Error ? err.message : "Custom evaluation failed.");
+        setErrorMessage(err instanceof Error ? err.message : "Full review check failed.");
       }
     } finally {
       setBusy(false);
@@ -151,13 +174,49 @@ export function App() {
       if (result.text) {
         setDocumentText(result.text);
         setSelectedScenarioId(null);
-        setHostStatus(`Loaded ${result.text.length} chars from ${result.source}.`);
-        await handleRunPrecheck(result.text);
+        setEditorMode("preview");
+        setHostStatus(`Scanned ${result.source}.`);
+        await handleQuickScan(result.text);
       } else {
         setHostStatus(`No text selected in ${result.source}.`);
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Unable to read host document text.");
+      setErrorMessage(err instanceof Error ? err.message : "Unable to read document text.");
+    }
+  };
+
+  const handleJumpToParagraph = async (
+    paragraphIndex: number,
+    pairedParagraphs: number[] = [],
+    note?: string,
+  ) => {
+    const targets =
+      pairedParagraphs.length > 0
+        ? Array.from(new Set([paragraphIndex, ...pairedParagraphs]))
+        : [paragraphIndex];
+    setHighlightedParagraphs(targets);
+    setEditorMode("preview");
+    setActiveView("review");
+
+    if (host === "word") {
+      try {
+        const feedback = await jumpToWordParagraph(paragraphIndex, note);
+        setHostStatus(feedback);
+      } catch {
+        setHostStatus(`Focused Paragraph ${paragraphIndex}.`);
+      }
+    } else {
+      setHostStatus(
+        targets.length > 1
+          ? `Highlighted related Paragraphs ${targets.join(" & ")} inline.`
+          : `Highlighted Paragraph ${paragraphIndex} inline.`,
+      );
+      window.setTimeout(() => {
+        const el = document.getElementById(`doc-para-${paragraphIndex}`);
+        if (el && typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }, 40);
     }
   };
 
@@ -165,48 +224,56 @@ export function App() {
     <div className="app-shell">
       <header className="masthead">
         <div className="brand-block">
-          <h1 className="brand-title">ramen legal</h1>
-          <span className="brand-subtitle">Legal-Operations Governance Workbench</span>
+          <img
+            src="/ramen-logo.png"
+            alt="ramen legal logo"
+            className="brand-logo"
+            width={36}
+            height={36}
+            data-testid="brand-logo"
+          />
+          <div className="brand-copy">
+            <h1 className="brand-title">ramen legal</h1>
+            <span className="brand-subtitle">Pre-Filing &amp; Legal Document Review</span>
+          </div>
         </div>
         <div className="status-chips">
           <span className="chip chip-accent">
-            {host === "word" ? "Word Add-In" : "Browser Workbench"}
+            {host === "word" ? "Word Add-In" : "Browser Review"}
           </span>
-          <span className="chip">Mode: {boot.mode}</span>
-          <span className="chip">ramen foundry 0.7.0</span>
         </div>
       </header>
 
       <NonAdvisoryBanner notice={boot.nonAdvisoryNotice} />
 
       <div className="toolbar-row">
-        <nav className="view-tabs" aria-label="Workbench views">
+        <nav className="view-tabs" aria-label="Review sections">
           <button
             type="button"
-            data-testid="tab-workflow"
-            className={`tab-btn${activeView === "workflow" ? " active" : ""}`}
-            onClick={() => setActiveView("workflow")}
+            data-testid="tab-review"
+            className={`tab-btn${activeView === "review" ? " active" : ""}`}
+            onClick={() => setActiveView("review")}
           >
-            Workflow &amp; Pre-Check
+            Document Review
           </button>
           <button
             type="button"
-            data-testid="tab-governance"
-            className={`tab-btn${activeView === "governance" ? " active" : ""}`}
-            onClick={() => setActiveView("governance")}
+            data-testid="tab-findings"
+            className={`tab-btn${activeView === "findings" ? " active" : ""}`}
+            onClick={() => setActiveView("findings")}
           >
-            Live Governance &amp; Trace
+            Review Findings
           </button>
           <button
             type="button"
-            data-testid="tab-audit"
-            className={`tab-btn${activeView === "audit" ? " active" : ""}`}
+            data-testid="tab-record"
+            className={`tab-btn${activeView === "record" ? " active" : ""}`}
             onClick={() => {
-              setActiveView("audit");
-              void refreshAuditAndShadow();
+              setActiveView("record");
+              void refreshComplianceRecord();
             }}
           >
-            Audit Ledger &amp; Shadow Report
+            Compliance Record
           </button>
         </nav>
 
@@ -220,19 +287,25 @@ export function App() {
       )}
 
       <main className="main-content">
-        {activeView === "workflow" && (
+        {activeView === "review" && (
           <WorkflowPrecheckView
             host={host}
             scenarios={boot.scenarios}
+            sampleDocument={sampleDocument}
             selectedScenarioId={selectedScenarioId}
             gate={gate}
             documentText={documentText}
-            includeRepairTrace={includeRepairTrace}
-            hasCounselSignoff={hasCounselSignoff}
-            hasClientAuthority={hasClientAuthority}
+            editorMode={editorMode}
+            highlightedParagraphs={highlightedParagraphs}
+            showSuggestedFixes={showSuggestedFixes}
+            hasCounselApproval={hasCounselApproval}
+            hasClientApproval={hasClientApproval}
+            verifyCitationsOnline={verifyCitationsOnline}
             precheck={precheck}
             busy={busy}
             hostStatus={hostStatus}
+            onChangeEditorMode={setEditorMode}
+            onLoadSampleDocument={handleLoadSampleDocument}
             onSelectScenario={handleSelectScenario}
             onRunScenario={(s) => void handleRunScenario(s)}
             onChangeGate={(g) => {
@@ -242,30 +315,34 @@ export function App() {
             onChangeDocumentText={(v) => {
               setDocumentText(v);
               setSelectedScenarioId(null);
+              setHighlightedParagraphs([]);
             }}
-            onToggleRepairTrace={setIncludeRepairTrace}
-            onToggleCounselSignoff={setHasCounselSignoff}
-            onToggleClientAuthority={setHasClientAuthority}
+            onToggleSuggestedFixes={setShowSuggestedFixes}
+            onToggleCounselApproval={setHasCounselApproval}
+            onToggleClientApproval={setHasClientApproval}
+            onToggleVerifyCitations={setVerifyCitationsOnline}
             onReadHost={(scope) => void handleReadHost(scope)}
-            onRunPrecheck={() => void handleRunPrecheck()}
-            onEvaluateCustom={() => void handleEvaluateCustom()}
+            onQuickScan={() => void handleQuickScan()}
+            onRunFullCheck={() => void handleRunFullCheck()}
+            onJumpToParagraph={(idx, paired, note) => void handleJumpToParagraph(idx, paired, note)}
           />
         )}
 
-        {activeView === "governance" && (
+        {activeView === "findings" && (
           <GovernanceTraceView
             host={host}
             evaluation={evaluation}
-            onJumpToWorkflow={() => setActiveView("workflow")}
+            onJumpToReview={() => setActiveView("review")}
+            onJumpToParagraph={(idx, paired, note) => void handleJumpToParagraph(idx, paired, note)}
           />
         )}
 
-        {activeView === "audit" && (
+        {activeView === "record" && (
           <AuditShadowView
             audit={audit}
             shadow={shadow}
             loading={busy}
-            onRefresh={() => void refreshAuditAndShadow()}
+            onRefresh={() => void refreshComplianceRecord()}
           />
         )}
       </main>

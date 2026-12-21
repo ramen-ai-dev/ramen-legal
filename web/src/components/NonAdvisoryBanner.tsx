@@ -4,8 +4,8 @@ interface NonAdvisoryBannerProps {
 
 export function NonAdvisoryBanner({ notice }: NonAdvisoryBannerProps) {
   return (
-    <aside className="non-advisory-banner" role="note" aria-label="Non-advisory governance notice">
-      <strong>Non-Advisory Legal-Operations Governance:</strong> {notice}
+    <aside className="non-advisory-banner" role="note" aria-label="Pre-filing safety notice">
+      {notice}
     </aside>
   );
 }

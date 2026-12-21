@@ -1,7 +1,9 @@
 export type GateType = "filing" | "privilege" | "binding";
 export type VerdictType = "ALLOW" | "BLOCK" | "HOLD";
+export type DocumentStatus = "Verified" | "Flagged" | "Unverified: Manual Review";
+export type CitationStatus = "Verified" | "Not Found" | "Unverified";
 export type HostKind = "word" | "browser";
-export type ActiveView = "workflow" | "governance" | "audit";
+export type ActiveView = "review" | "findings" | "record";
 
 export interface CuratedScenario {
   id: string;
@@ -15,6 +17,14 @@ export interface CuratedScenario {
   sample_text: string;
 }
 
+export interface SampleDocument {
+  id: string;
+  title: string;
+  gate: GateType;
+  summary: string;
+  text: string;
+}
+
 export interface BootPayload {
   token: string;
   mode: "local" | "keyed";
@@ -22,6 +32,100 @@ export interface BootPayload {
   version: string;
   nonAdvisoryNotice: string;
   scenarios: CuratedScenario[];
+  sampleDocument?: SampleDocument;
+}
+
+export interface DocSectionMeta {
+  paragraph_index: number;
+  section_ref: string;
+  heading: string | null;
+  char_count: number;
+}
+
+export interface DefinedTermMeta {
+  term: string;
+  paragraph_index: number;
+  section_ref: string;
+  has_exclusion: boolean;
+  has_cap: boolean;
+}
+
+export interface DependencyLinkMeta {
+  source_paragraph: number;
+  source_section: string;
+  target_paragraph: number;
+  target_section: string;
+  link_type: "defined_term" | "cross_reference";
+  label: string;
+}
+
+export interface CrossClauseContradictionMeta {
+  code: string;
+  definition_paragraph: number;
+  operative_paragraph: number;
+  term: string;
+  summary: string;
+  recommended_action: string;
+  paired_paragraphs: number[];
+}
+
+export interface PrivilegeSignalMeta {
+  category: string;
+  signal_kind: "explicit" | "implied";
+  paragraph_index: number;
+  section_ref: string;
+}
+
+export interface AuthoritySignalMeta {
+  paragraph_index: number;
+  section_ref: string;
+  summary: string;
+}
+
+export interface DocumentIntelReport {
+  paragraph_count: number;
+  sections: DocSectionMeta[];
+  defined_terms: DefinedTermMeta[];
+  dependency_links: DependencyLinkMeta[];
+  contradictions: CrossClauseContradictionMeta[];
+  privilege_signals: PrivilegeSignalMeta[];
+  authority_signals: AuthoritySignalMeta[];
+  cite_placeholder_paragraphs: number[];
+}
+
+export interface CitationItem {
+  citation: string;
+  kind: "case" | "usc" | "cfr" | "placeholder";
+  status: CitationStatus;
+  paragraph_index: number;
+  section_ref: string;
+  source: string;
+  detail: string;
+  url: string | null;
+}
+
+export interface CitationReport {
+  total: number;
+  verified_count: number;
+  not_found_count: number;
+  unverified_count: number;
+  live_lookup_used: boolean;
+  disclaimer: string;
+  citations: CitationItem[];
+}
+
+export interface LawyerIssue {
+  id: string;
+  priority: number;
+  severity: "block" | "review" | "info";
+  category: string;
+  title: string;
+  what_is_wrong: string;
+  what_to_do_next: string;
+  paragraph_index: number | null;
+  section_ref: string | null;
+  paired_paragraphs: number[];
+  statutory_anchors: string[];
 }
 
 export interface PrecheckFinding {
@@ -34,12 +138,17 @@ export interface PrecheckResponse {
   vertical: string;
   layer: number;
   elapsed_ms: number;
+  document_status: DocumentStatus;
   has_privilege_markers: boolean;
+  has_implied_privilege: boolean;
   categories: string[];
   findings: PrecheckFinding[];
   has_unresolved_cite_placeholders: boolean;
   unresolved_cite_count: number;
   recommended_action: string;
+  doc_intel: DocumentIntelReport;
+  citation_report: CitationReport;
+  issues: LawyerIssue[];
   non_advisory_notice: string;
 }
 
@@ -77,6 +186,7 @@ export interface RepairTraceStep {
   step: number;
   phase: string;
   verdict: VerdictType;
+  verdict_label?: string;
   layer: number | null;
   code: string;
   steering: string;
@@ -107,6 +217,8 @@ export interface EvaluateResponse {
   request_id: string;
   gate: GateType;
   verdict: VerdictType;
+  verdict_label: string;
+  document_status: DocumentStatus;
   decision_status: string;
   executed: boolean;
   layer: number | null;
@@ -124,6 +236,10 @@ export interface EvaluateResponse {
   scenario_id: string | null;
   mode: string;
   bundle_id: string;
+  paired_clause_paragraphs: number[];
+  doc_intel: DocumentIntelReport;
+  citation_report: CitationReport;
+  issues: LawyerIssue[];
   precheck: PrecheckResponse | null;
   repair_trace: RepairTrace | null;
   compliance_stamp: string;
@@ -203,19 +319,15 @@ export interface ShadowReportResponse {
   non_advisory_notice: string;
 }
 
-declare global {
-  interface Window {
-    __WORKBENCH_BOOT__?: BootPayload;
-    Office?: {
-      context?: {
-        host?: string;
-      };
-      onReady?: (cb: () => void) => void;
-    };
-    Word?: {
-      run: <T>(callback: (context: WordContextLike) => Promise<T>) => Promise<T>;
-    };
-  }
+export interface WordRangeLike {
+  select: () => void;
+  font?: { highlightColor?: string };
+  insertComment?: (text: string) => void;
+}
+
+export interface WordParagraphLike {
+  text: string;
+  getRange: () => WordRangeLike;
 }
 
 export interface WordContextLike {
@@ -223,6 +335,10 @@ export interface WordContextLike {
     getSelection: () => { text: string; load: (prop: string) => void };
     body: {
       text: string;
+      paragraphs?: {
+        items: WordParagraphLike[];
+        load: (prop: string) => void;
+      };
       load: (prop: string) => void;
       insertParagraph: (text: string, location: string) => {
         font?: { size?: number; color?: string };
@@ -230,4 +346,22 @@ export interface WordContextLike {
     };
   };
   sync: () => Promise<void>;
+}
+
+declare global {
+  interface Window {
+    __WORKBENCH_BOOT__?: BootPayload;
+    Office?: {
+      context?: {
+        host?: string;
+        requirements?: {
+          isSetSupported?: (name: string, minVersion: string) => boolean;
+        };
+      };
+      onReady?: (cb: () => void) => void;
+    };
+    Word?: {
+      run: <T>(callback: (context: WordContextLike) => Promise<T>) => Promise<T>;
+    };
+  }
 }

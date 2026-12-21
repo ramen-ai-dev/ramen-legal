@@ -7,12 +7,19 @@ import type {
   ShadowReportResponse,
   UsageResponse,
 } from "../types/workbench";
-import { FALLBACK_SCENARIOS, NON_ADVISORY_FALLBACK } from "../data/fallbackScenarios";
+import {
+  FALLBACK_SAMPLE_DOCUMENT,
+  FALLBACK_SCENARIOS,
+  NON_ADVISORY_FALLBACK,
+} from "../data/fallbackScenarios";
 
 export function readBootPayload(): BootPayload {
   const boot = typeof window !== "undefined" ? window.__WORKBENCH_BOOT__ : undefined;
   if (boot && typeof boot.token === "string") {
-    return boot;
+    return {
+      ...boot,
+      sampleDocument: boot.sampleDocument ?? FALLBACK_SAMPLE_DOCUMENT,
+    };
   }
   return {
     token: "",
@@ -21,6 +28,7 @@ export function readBootPayload(): BootPayload {
     version: "0.1.0",
     nonAdvisoryNotice: NON_ADVISORY_FALLBACK,
     scenarios: FALLBACK_SCENARIOS,
+    sampleDocument: FALLBACK_SAMPLE_DOCUMENT,
   };
 }
 
@@ -43,6 +51,7 @@ export interface EvaluatePayload {
   has_counsel_signoff?: boolean;
   has_client_authority?: boolean;
   include_repair_trace?: boolean;
+  verify_citations?: boolean;
 }
 
 export class VerticalWorkbenchClient {
@@ -85,11 +94,16 @@ export class VerticalWorkbenchClient {
     return parsed as T;
   }
 
-  precheck(text: string, knownConfidentialTerms: string[] = []): Promise<PrecheckResponse> {
+  precheck(
+    text: string,
+    verifyCitations = false,
+    knownConfidentialTerms: string[] = [],
+  ): Promise<PrecheckResponse> {
     return this.request<PrecheckResponse>("/api/precheck", {
       method: "POST",
       body: JSON.stringify({
         text,
+        verify_citations: verifyCitations,
         known_confidential_terms: knownConfidentialTerms,
       }),
     });

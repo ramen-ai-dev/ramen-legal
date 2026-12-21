@@ -31,13 +31,59 @@ export async function readHostDocumentText(
     });
     return {
       text: captured.trim(),
-      source: scope === "selection" ? "Microsoft Word selection" : "Microsoft Word active document",
+      source: scope === "selection" ? "Word selection" : "Word document",
     };
   }
   return {
     text: browserFallbackText,
-    source: "Browser workbench editor",
+    source: "Document editor",
   };
+}
+
+export async function jumpToWordParagraph(
+  paragraphIndex: number,
+  commentNote?: string,
+): Promise<string> {
+  if (detectHost() !== "word" || !window.Word) {
+    return `Highlighted Paragraph ${paragraphIndex} in document preview.`;
+  }
+
+  const supportsComments = Boolean(
+    window.Office?.context?.requirements?.isSetSupported?.("WordApi", "1.4"),
+  );
+
+  let commented = false;
+  await window.Word.run(async (context) => {
+    const paragraphs = context.document.body.paragraphs;
+    if (!paragraphs) {
+      return;
+    }
+    paragraphs.load("text");
+    await context.sync();
+    const nonEmpty = paragraphs.items.filter((p) => p.text && p.text.trim().length > 0);
+    const target = nonEmpty[Math.max(0, Math.min(paragraphIndex - 1, nonEmpty.length - 1))];
+    if (!target) {
+      return;
+    }
+    const range = target.getRange();
+    range.select();
+    if (range.font) {
+      range.font.highlightColor = "Yellow";
+    }
+    if (supportsComments && commentNote && typeof range.insertComment === "function") {
+      try {
+        range.insertComment(commentNote);
+        commented = true;
+      } catch {
+        commented = false;
+      }
+    }
+    await context.sync();
+  });
+
+  return commented
+    ? `Highlighted Paragraph ${paragraphIndex} in Word and added a review comment.`
+    : `Scrolled to and highlighted Paragraph ${paragraphIndex} in Word.`;
 }
 
 export async function insertOrCopyComplianceStamp(stamp: string): Promise<string> {
@@ -50,50 +96,43 @@ export async function insertOrCopyComplianceStamp(stamp: string): Promise<string
       }
       await context.sync();
     });
-    return "Inserted compliance-verification stamp into active Word document.";
+    return "Inserted verification stamp at the end of the Word document.";
   }
 
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(stamp);
-      return "Copied compliance-verification stamp to clipboard.";
+      return "Copied verification stamp to clipboard.";
     } catch {
-      return "Compliance stamp ready below for manual copy.";
+      return "Verification stamp ready below.";
     }
   }
-  return "Compliance stamp ready below for manual copy.";
+  return "Verification stamp ready below.";
 }
 
 export function downloadComplianceDossier(evaluation: EvaluateResponse): void {
   const dossier = {
-    schema: "ramen-legal.compliance-dossier/1",
+    schema: "ramen-legal.compliance-dossier/2",
     generated_at_utc: new Date().toISOString(),
     non_advisory_notice: evaluation.non_advisory_notice,
     request_id: evaluation.request_id,
-    mode: evaluation.mode,
-    bundle_id: evaluation.bundle_id,
-    gate: evaluation.gate,
-    scenario_id: evaluation.scenario_id,
-    verdict: evaluation.verdict,
-    decision_status: evaluation.decision_status,
-    layer: evaluation.layer,
-    findings: evaluation.findings,
+    verdict: evaluation.verdict_label,
+    document_status: evaluation.document_status,
     statutory_anchors: evaluation.statutory_anchors,
-    steering: evaluation.steering,
-    reason: evaluation.reason,
+    issues: evaluation.issues,
+    citation_report: evaluation.citation_report,
     receipt_id: evaluation.receipt_id,
     payload_hash: evaluation.payload_hash,
     receipt_verified: evaluation.receipt_verified,
     certificate: evaluation.certificate,
     compliance_stamp: evaluation.compliance_stamp,
-    repair_trace: evaluation.repair_trace,
   };
 
   const blob = new Blob([JSON.stringify(dossier, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
-  anchor.download = `ramen-legal-dossier-${evaluation.request_id}.json`;
+  anchor.download = `ramen-legal-review-${evaluation.request_id}.json`;
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);

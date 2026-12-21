@@ -1,30 +1,44 @@
 import { useState } from "react";
-import type { EvaluateResponse, HostKind } from "../types/workbench";
+import type { CitationStatus, DocumentStatus, EvaluateResponse, HostKind } from "../types/workbench";
 import { downloadComplianceDossier, insertOrCopyComplianceStamp } from "../lib/hostAdapter";
 
 interface GovernanceTraceViewProps {
   host: HostKind;
   evaluation: EvaluateResponse | null;
-  onJumpToWorkflow: () => void;
+  onJumpToReview: () => void;
+  onJumpToParagraph: (paragraphIndex: number, pairedParagraphs?: number[], note?: string) => void;
+}
+
+function documentStatusClass(status: DocumentStatus): string {
+  if (status === "Verified") return "status-Verified";
+  if (status === "Flagged") return "status-Flagged";
+  return "status-Unverified";
+}
+
+function citationStatusClass(status: CitationStatus): string {
+  if (status === "Verified") return "status-Verified";
+  if (status === "Not Found") return "status-NotFound";
+  return "status-Unverified";
 }
 
 export function GovernanceTraceView({
   host,
   evaluation,
-  onJumpToWorkflow,
+  onJumpToReview,
+  onJumpToParagraph,
 }: GovernanceTraceViewProps) {
   const [stampFeedback, setStampFeedback] = useState<string | null>(null);
-  const [showRawCert, setShowRawCert] = useState(false);
+  const [showCertificate, setShowCertificate] = useState(false);
 
   if (!evaluation) {
     return (
-      <section className="panel" data-testid="view-governance">
+      <section className="panel" data-testid="view-findings">
         <div className="empty-state">
           <p style={{ marginTop: 0 }}>
-            No governance evaluation has been executed in this session yet.
+            Run a full document check to see whether your draft is ready to file or send.
           </p>
-          <button type="button" className="btn btn-primary" onClick={onJumpToWorkflow}>
-            Select a Scenario or Paste Document Text
+          <button type="button" className="btn btn-primary" onClick={onJumpToReview}>
+            Return to Document Review
           </button>
         </div>
       </section>
@@ -36,35 +50,33 @@ export function GovernanceTraceView({
     setStampFeedback(msg);
   };
 
-  return (
-    <div className="split-grid" data-testid="view-governance">
-      <section className="panel" aria-label="Governance verdict and statutory anchors">
-        <div className="panel-header">
-          <h2 className="panel-title">Live Governance Verdict</h2>
-          <span className={`verdict-badge large verdict-${evaluation.verdict}`} data-testid="verdict-badge">
-            {evaluation.verdict}
-          </span>
-        </div>
+  const verdictQuestionAnswer =
+    evaluation.verdict === "BLOCK"
+      ? "Do not file or send until the items below are resolved."
+      : evaluation.verdict === "HOLD"
+        ? "Supervising attorney or client approval is required before proceeding."
+        : "No blocking compliance issues were found; attorney review still applies.";
 
-        <div className="metric-row">
-          <div className="metric-box">
-            <span className="metric-label">Decision Status</span>
-            <span className="metric-value">{evaluation.decision_status}</span>
-          </div>
-          <div className="metric-box">
-            <span className="metric-label">Enforcement Layer</span>
-            <span className="metric-value">
-              {evaluation.layer ? `Layer ${evaluation.layer}` : "Pre-Gate"}
+  return (
+    <div className="split-grid" data-testid="view-findings">
+      <section className="panel" aria-label="Pre-filing decision and findings">
+        <div className={`decision-callout verdict-${evaluation.verdict}`}>
+          <p className="decision-question">Is this safe to file or send?</p>
+          <div className="audit-row-top" style={{ marginBottom: 4 }}>
+            <h2 className="decision-headline" data-testid="verdict-badge">
+              {evaluation.verdict_label}
+            </h2>
+            <span className={`verdict-badge ${documentStatusClass(evaluation.document_status)}`}>
+              {evaluation.document_status}
             </span>
           </div>
-          <div className="metric-box">
-            <span className="metric-label">Gate Latency</span>
-            <span className="metric-value">{evaluation.latency_ms.toFixed(2)} ms</span>
-          </div>
+          <p className="scenario-summary" style={{ margin: 0 }}>
+            {verdictQuestionAnswer}
+          </p>
         </div>
 
-        <div className="light-well">
-          <h3 className="well-title">Statutory &amp; Ethical Anchors</h3>
+        <div className="light-well" style={{ marginTop: 0 }}>
+          <h3 className="well-title">Applicable Rules &amp; Standards</h3>
           <div className="anchor-list">
             {evaluation.statutory_anchors.map((anchor) => (
               <span key={anchor} className="anchor-pill">
@@ -75,19 +87,144 @@ export function GovernanceTraceView({
         </div>
 
         <div className="light-well">
-          <h3 className="well-title">Steering Directive &amp; Findings</h3>
-          <div className="steering-box">
-            {evaluation.steering ||
-              evaluation.reason ||
-              "Action satisfied pre-execution legal-operations controls and cleared with verified cryptographic receipt."}
+          <h3 className="well-title">What Is Wrong &amp; What To Do Next</h3>
+          {evaluation.issues.length > 0 ? (
+            <div className="issue-list">
+              {evaluation.issues.map((issue) => (
+                <article key={issue.id} className={`issue-card sev-${issue.severity}`}>
+                  <div className="issue-head">
+                    <h4 className="issue-title">{issue.title}</h4>
+                    <span
+                      className={`verdict-badge ${
+                        issue.severity === "block"
+                          ? "verdict-BLOCK"
+                          : issue.severity === "review"
+                            ? "verdict-HOLD"
+                            : "status-Unverified"
+                      }`}
+                    >
+                      {issue.category}
+                    </span>
+                  </div>
+                  <p className="issue-detail">
+                    <strong>What is wrong:</strong> {issue.what_is_wrong}
+                  </p>
+                  <p className="issue-next">
+                    <strong>Next step:</strong> {issue.what_to_do_next}
+                  </p>
+                  {issue.paragraph_index !== null && (
+                    <div className="action-bar" style={{ marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-compact"
+                        data-testid={`finding-jump-${issue.paragraph_index}`}
+                        onClick={() =>
+                          onJumpToParagraph(
+                            issue.paragraph_index!,
+                            issue.paired_paragraphs,
+                            `${issue.title}: ${issue.what_to_do_next}`,
+                          )
+                        }
+                      >
+                        {issue.paired_paragraphs.length >= 2
+                          ? `Jump to Paragraphs ${issue.paired_paragraphs.join(" & ")}`
+                          : `Jump to Paragraph ${issue.paragraph_index}`}
+                      </button>
+                    </div>
+                  )}
+                </article>
+              ))}
+            </div>
+          ) : (
+            <p className="scenario-summary" style={{ margin: 0 }}>
+              {evaluation.steering ||
+                evaluation.reason ||
+                "All checked citations, confidentiality controls, and approvals cleared pre-filing review."}
+            </p>
+          )}
+        </div>
+
+        {evaluation.citation_report.citations.length > 0 && (
+          <div className="light-well">
+            <h3 className="well-title">Citation Verification Results</h3>
+            <div className="card-stack">
+              {evaluation.citation_report.citations.map((cit) => (
+                <div
+                  key={`${cit.paragraph_index}-${cit.citation}`}
+                  className="audit-row"
+                  style={{ background: "#ffffff" }}
+                >
+                  <div className="audit-row-top">
+                    <strong>
+                      {cit.citation} ({cit.section_ref})
+                    </strong>
+                    <span className={`verdict-badge ${citationStatusClass(cit.status)}`}>
+                      {cit.status}
+                    </span>
+                  </div>
+                  <p className="scenario-summary" style={{ margin: 0 }}>
+                    {cit.detail}{" "}
+                    {cit.url && (
+                      <a href={cit.url} target="_blank" rel="noreferrer">
+                        View source
+                      </a>
+                    )}
+                  </p>
+                </div>
+              ))}
+            </div>
+            <p className="citation-disclaimer">{evaluation.citation_report.disclaimer}</p>
           </div>
-          {evaluation.findings.length > 0 && (
-            <div className="mono-block">Findings: {evaluation.findings.join(", ")}</div>
+        )}
+      </section>
+
+      <section className="panel" aria-label="Suggested fixes, verification stamp, and certificate">
+        <div className="panel-header">
+          <h2 className="panel-title">Actions &amp; Suggested Fixes</h2>
+          <span
+            className={`verdict-badge ${evaluation.receipt_verified ? "verdict-ALLOW" : "verdict-HOLD"}`}
+          >
+            {evaluation.receipt_verified ? "Signed Record" : "Review Hold"}
+          </span>
+        </div>
+
+        <div className="light-well" style={{ marginTop: 0 }}>
+          <h3 className="well-title">Suggested Fixes</h3>
+          {evaluation.repair_trace ? (
+            <div data-testid="suggested-fixes-panel">
+              <p className="scenario-summary" style={{ marginBottom: 10 }}>
+                {evaluation.repair_trace.final_message}
+              </p>
+              <div className="card-stack">
+                {evaluation.repair_trace.steps.map((step) => (
+                  <div key={step.step} className="audit-row" style={{ background: "#ffffff" }}>
+                    <div className="audit-row-top">
+                      <strong>
+                        Step {step.step}: {step.phase}
+                      </strong>
+                      <span className={`verdict-badge verdict-${step.verdict}`}>
+                        {step.verdict_label ?? step.verdict}
+                      </span>
+                    </div>
+                    {step.steering && (
+                      <p className="scenario-summary" style={{ margin: 0 }}>
+                        {step.steering}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <p className="scenario-summary" style={{ margin: 0 }}>
+              Enable &quot;Show suggested fixes&quot; before running a full check to preview
+              step-by-step remediation options.
+            </p>
           )}
         </div>
 
         <div className="light-well">
-          <h3 className="well-title">Compliance Verification Stamp &amp; Dossier</h3>
+          <h3 className="well-title">Verification Stamp &amp; Export</h3>
           <div className="mono-block">{evaluation.compliance_stamp}</div>
           <div className="action-bar" style={{ marginTop: 10 }}>
             <button
@@ -104,115 +241,65 @@ export function GovernanceTraceView({
               data-testid="btn-download-dossier"
               onClick={() => downloadComplianceDossier(evaluation)}
             >
-              Download JSON Dossier
+              Download Compliance Dossier
             </button>
           </div>
           {stampFeedback && <div className="alert-info">{stampFeedback}</div>}
         </div>
-      </section>
 
-      <section className="panel" aria-label="Schema V5 Ed25519 certificate and BrainHarness trace">
-        <div className="panel-header">
-          <h2 className="panel-title">Schema V5 Ed25519 Certificate</h2>
-          <span
-            className={`verdict-badge ${evaluation.receipt_verified ? "verdict-ALLOW" : "verdict-HOLD"}`}
-          >
-            {evaluation.receipt_verified ? "Ed25519 Verified" : "Layer 1 Local Hold"}
-          </span>
-        </div>
+        <div className="light-well">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <h3 className="well-title" style={{ margin: 0 }}>
+              Cryptographic Proof (Auditors)
+            </h3>
+            <button
+              type="button"
+              className="btn btn-compact"
+              data-testid="toggle-certificate"
+              onClick={() => setShowCertificate((prev) => !prev)}
+            >
+              {showCertificate ? "Hide Verification Certificate" : "View Verification Certificate"}
+            </button>
+          </div>
 
-        <div className="kv-grid">
-          <div className="kv-item">
-            <span className="kv-key">Request ID</span>
-            <span className="kv-val">{evaluation.request_id}</span>
-          </div>
-          <div className="kv-item">
-            <span className="kv-key">Bundle ID</span>
-            <span className="kv-val">{evaluation.bundle_id}</span>
-          </div>
-          <div className="kv-item">
-            <span className="kv-key">Receipt ID</span>
-            <span className="kv-val">{evaluation.receipt_id ?? "none (halted at Layer 1)"}</span>
-          </div>
-          <div className="kv-item">
-            <span className="kv-key">Journal Sequence</span>
-            <span className="kv-val">
-              {evaluation.journal_seq !== null ? `#${evaluation.journal_seq}` : "n/a"}
-            </span>
-          </div>
-          <div className="kv-item">
-            <span className="kv-key">Payload SHA-256</span>
-            <span className="kv-val">{evaluation.payload_hash ?? "n/a"}</span>
-          </div>
-          <div className="kv-item">
-            <span className="kv-key">Signing Key ID</span>
-            <span className="kv-val">{evaluation.certificate?.kid ?? "local-layer-1"}</span>
-          </div>
-        </div>
-
-        {evaluation.certificate && (
-          <div className="light-well">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <h3 className="well-title" style={{ margin: 0 }}>
-                Signed Envelope (Schema V{evaluation.certificate.schema_version})
-              </h3>
-              <button
-                type="button"
-                className="btn btn-compact"
-                onClick={() => setShowRawCert((prev) => !prev)}
-              >
-                {showRawCert ? "Hide Envelope" : "Inspect Envelope"}
-              </button>
-            </div>
-            {showRawCert && (
-              <pre className="mono-block">
-                {JSON.stringify(evaluation.certificate, null, 2)}
-              </pre>
-            )}
-          </div>
-        )}
-
-        <div className="light-well" style={{ marginTop: 14 }}>
-          <h3 className="well-title">BrainHarness Repair Trace</h3>
-          {evaluation.repair_trace ? (
-            <div data-testid="repair-trace">
-              <div className="kv-grid" style={{ marginBottom: 10 }}>
+          {showCertificate && (
+            <div style={{ marginTop: 12 }} data-testid="certificate-panel">
+              <div className="kv-grid">
                 <div className="kv-item">
-                  <span className="kv-key">Run Status</span>
-                  <span className="kv-val">{evaluation.repair_trace.status}</span>
+                  <span className="kv-key">Check ID</span>
+                  <span className="kv-val">{evaluation.request_id}</span>
                 </div>
                 <div className="kv-item">
-                  <span className="kv-key">Repair Loops / Turns</span>
+                  <span className="kv-key">Certificate ID</span>
+                  <span className="kv-val">{evaluation.receipt_id ?? "Pending remediation"}</span>
+                </div>
+                <div className="kv-item">
+                  <span className="kv-key">Signing Key</span>
+                  <span className="kv-val">{evaluation.certificate?.kid ?? "Local review hold"}</span>
+                </div>
+                <div className="kv-item">
+                  <span className="kv-key">Signature Status</span>
                   <span className="kv-val">
-                    {evaluation.repair_trace.repair_loops} loops / {evaluation.repair_trace.turns} turns
+                    {evaluation.receipt_verified ? "Verified (Schema V5 Ed25519)" : "Not issued (blocked prior to sign-off)"}
+                  </span>
+                </div>
+                <div className="kv-item">
+                  <span className="kv-key">Document Digest (SHA-256)</span>
+                  <span className="kv-val">{evaluation.payload_hash ?? "n/a"}</span>
+                </div>
+                <div className="kv-item">
+                  <span className="kv-key">Log Entry</span>
+                  <span className="kv-val">
+                    {evaluation.journal_seq !== null ? `#${evaluation.journal_seq}` : "n/a"}
                   </span>
                 </div>
               </div>
-              <div className="trace-list">
-                {evaluation.repair_trace.steps.map((step) => (
-                  <div key={step.step} className="trace-step">
-                    <div className="trace-step-head">
-                      <strong>
-                        Step {step.step}: {step.phase.replace(/_/g, " ")}
-                      </strong>
-                      <span className={`verdict-badge verdict-${step.verdict}`}>
-                        {step.verdict}
-                      </span>
-                    </div>
-                    <div className="kv-val" style={{ marginBottom: 4 }}>
-                      code={step.code}
-                      {step.receipt_id ? ` | receipt=${step.receipt_id}` : ""}
-                    </div>
-                    {step.steering && <div className="scenario-summary">{step.steering}</div>}
-                  </div>
-                ))}
-              </div>
+              {evaluation.certificate && (
+                <pre className="mono-block">
+                  {JSON.stringify(evaluation.certificate, null, 2)}
+                </pre>
+              )}
             </div>
-          ) : (
-            <p className="scenario-summary" style={{ margin: 0 }}>
-              Enable &quot;Include BrainHarness repair trace&quot; in Workflow &amp; Pre-Check to
-              inspect automated multi-turn remediation and digest-only checkpoints.
-            </p>
           )}
         </div>
       </section>

@@ -45,7 +45,7 @@ def _tracked_source_files() -> list[Path]:
             for path in sorted(base.rglob("*")):
                 if path.is_file() and path.suffix in {".py", ".ts", ".tsx", ".css", ".html", ".mjs"}:
                     files.append(path)
-    for top in ("README.md", "pyproject.toml", "web/index.html"):
+    for top in ("README.md", "pyproject.toml", "web/index.html", "word-addin/manifest.xml"):
         p = REPO_ROOT / top
         if p.is_file():
             files.append(p)

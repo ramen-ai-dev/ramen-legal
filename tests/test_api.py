@@ -85,7 +85,13 @@ def test_all_six_curated_scenarios_offline(
         assert body["receipt_verified"] is expect_verified
         assert len(body["statutory_anchors"]) >= 1
         assert body["compliance_stamp"].startswith("[ramen legal verification |")
-        assert "non-advisory" in body["non_advisory_notice"].lower()
+        assert "does not replace attorney judgment" in body["non_advisory_notice"].lower()
+        assert body["verdict_label"] in (
+            "Blocked: Action Needed",
+            "Attorney Review Required",
+            "Ready for Review",
+        )
+        assert body["document_status"] in ("Verified", "Flagged", "Unverified: Manual Review")
 
         if expect_verified:
             assert body["certificate"] is not None

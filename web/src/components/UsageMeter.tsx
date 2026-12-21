@@ -7,8 +7,8 @@ interface UsageMeterProps {
 export function UsageMeter({ usage }: UsageMeterProps) {
   if (!usage) {
     return (
-      <div className="usage-card" aria-label="Evaluation quota">
-        <span>Loading monthly quota...</span>
+      <div className="usage-card" aria-label="Monthly review allowance">
+        <span>Loading monthly allowance...</span>
       </div>
     );
   }
@@ -19,7 +19,7 @@ export function UsageMeter({ usage }: UsageMeterProps) {
     <div
       className={`usage-card${usage.quota_exceeded ? " exceeded" : ""}`}
       data-testid="usage-meter"
-      aria-label="Monthly evaluation quota"
+      aria-label="Monthly review allowance"
     >
       <span>
         <strong>
@@ -39,7 +39,7 @@ export function UsageMeter({ usage }: UsageMeterProps) {
         target="_blank"
         rel="noreferrer"
       >
-        Enterprise Upgrade
+        Enterprise Plan
       </a>
       <a className="usage-cta-link" href={usage.enterprise_cta.contact}>
         Contact Sales

@@ -1,4 +1,4 @@
-"""Local-first FastAPI server serving the 5-route legal API and unified web/dist workbench.
+"""Local-first FastAPI server serving the 5-route legal API, unified web/dist, and Word add-in assets.
 
 Binds strictly to 127.0.0.1:8790 by default. Zero .env auto-loading.
 """
@@ -11,13 +11,14 @@ from datetime import datetime
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from api import __version__
 from api.engine import LegalWorkbenchService, NON_ADVISORY_NOTICE
 from api.routes import build_workbench_router
+from api.scenarios import MULTI_SECTION_DEMO_DOCUMENT
 from api.security import (
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -33,6 +34,8 @@ from api.usage_store import FREEMIUM_MONTHLY_LIMIT
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_WEB_DIST = REPO_ROOT / "web" / "dist"
+DEFAULT_WEB_PUBLIC = REPO_ROOT / "web" / "public"
+DEFAULT_WORD_ASSETS = REPO_ROOT / "word-addin" / "assets"
 DEFAULT_DATA_DIR = REPO_ROOT / "out" / "workbench_state"
 
 
@@ -58,7 +61,7 @@ def create_app(
         clock=clock,
     )
     app = FastAPI(
-        title="ramen legal governance workbench",
+        title="ramen legal pre-filing review",
         version=__version__,
         docs_url=None,
         redoc_url=None,
@@ -73,6 +76,12 @@ def create_app(
     assets_dir = dist_dir / "assets"
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+    if DEFAULT_WORD_ASSETS.is_dir():
+        app.mount(
+            "/word-addin/assets",
+            StaticFiles(directory=str(DEFAULT_WORD_ASSETS)),
+            name="word-addin-assets",
+        )
 
     boot_data = {
         "token": token,
@@ -81,7 +90,15 @@ def create_app(
         "version": __version__,
         "nonAdvisoryNotice": NON_ADVISORY_NOTICE,
         "scenarios": service.public_scenarios(),
+        "sampleDocument": MULTI_SECTION_DEMO_DOCUMENT,
     }
+
+    @app.get("/ramen-logo.png")
+    def serve_brand_logo() -> FileResponse:
+        for candidate in (dist_dir / "ramen-logo.png", DEFAULT_WEB_PUBLIC / "ramen-logo.png"):
+            if candidate.is_file():
+                return FileResponse(path=str(candidate), media_type="image/png")
+        raise HTTPException(status_code=404, detail="Brand logo not found.")
 
     @app.get("/", response_class=HTMLResponse)
     def serve_index() -> HTMLResponse:
@@ -91,9 +108,9 @@ def create_app(
             return HTMLResponse(content=inject_boot_payload(html, boot_data))
         fallback = (
             "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
-            "<title>ramen legal workbench</title></head><body>"
-            "<h1>ramen legal workbench</h1>"
-            "<p>Build web/dist via npm run build to serve the unified UI.</p>"
+            "<title>ramen legal | Pre-Filing &amp; Legal Document Review</title></head><body>"
+            "<h1>ramen legal</h1>"
+            "<p>Build web/dist via npm run build to serve the unified review workbench.</p>"
             "</body></html>"
         )
         return HTMLResponse(content=inject_boot_payload(fallback, boot_data))
@@ -115,7 +132,7 @@ def create_app(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="ramen-legal-server",
-        description="Run the local ramen legal governance API and unified workbench.",
+        description="Run the local ramen legal pre-filing API and unified workbench.",
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
@@ -152,7 +169,7 @@ def main(argv: list[str] | None = None) -> None:
         port=args.port,
         data_dir=args.data_dir,
     )
-    print(f"ramen legal workbench ({mode}) listening on http://{args.host}:{args.port}")
+    print(f"ramen legal ({mode}) listening on http://{args.host}:{args.port}")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
