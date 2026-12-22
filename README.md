@@ -56,9 +56,12 @@ Both `word-addin/manifest.xml` and `outlook-addin/manifest.xml` point to `https:
    ```zsh
    npx office-addin-dev-certs install --days 30
    ```
-2. Serve `https://localhost:8790` with the installed certificate (`~/.office-addin-dev-certs/localhost.crt` and `localhost.key`).
-3. **Word:** Sideload `word-addin/manifest.xml` on macOS (`~/Library/Containers/com.microsoft.Word/Data/Documents/wef/`), Windows, or Word on the Web (**Home -> Add-ins -> Upload My Add-in**).
-4. **Outlook:** Sideload `outlook-addin/manifest.xml` in Outlook on the Web (**Settings -> Mail -> Customize actions / Add-ins -> Add custom add-in**) or Outlook on macOS/Windows.
+2. Start the server in HTTPS mode (automatically loads `~/.office-addin-dev-certs/localhost.crt` and `localhost.key`, or pass `--ssl-cert` and `--ssl-key`):
+   ```zsh
+   uv run python -m api.server --local --https --host localhost
+   ```
+3. **Word on the Web / Desktop:** Sideload `word-addin/manifest.xml` via **Home -> Add-ins -> Upload My Add-in** (or macOS `~/Library/Containers/com.microsoft.Word/Data/Documents/wef/`).
+4. **Outlook on the Web / Desktop:** Sideload `outlook-addin/manifest.xml` via **Settings -> Mail -> Customize actions / Add-ins -> Add custom add-in**.
 
 ### Outlook Requirement-Set Compatibility & Fallback
 

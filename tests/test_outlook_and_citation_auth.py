@@ -377,5 +377,14 @@ def test_outlook_manifest_xml_launchevent_and_reused_icons(tmp_path: Path) -> No
         assert r_html.status_code == 200
         assert r_js.status_code == 200
         assert "onMessageSendHandler" in r_js.text
+        assert "root.onMessageSendHandler = onMessageSendHandler" in r_js.text
+        assert "Office.onReady" in r_js.text
+        assert "getAttachmentsAsync" in r_js.text
+        assert "toInternalCount" in r_js.text
     finally:
         app.state.service.close()
+
+    loader_src = (REPO_ROOT / "web" / "src" / "lib" / "officeLoader.ts").read_text(encoding="utf-8")
+    assert "https://appsforoffice.microsoft.com/lib/1/hosted/office.js" in loader_src
+    assert "window.self !== window.top" in loader_src
+    assert "Office.onReady" in loader_src

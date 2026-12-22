@@ -71,13 +71,21 @@ export async function readOutlookComposeDraft(
         : Promise.resolve(""),
     ]);
 
+    const rawAttachments =
+      typeof item.getAttachmentsAsync === "function"
+        ? await getOfficeAsync<Array<{ name?: string }>>(
+            (cb) => item.getAttachmentsAsync!(cb),
+            item.attachments || [],
+          )
+        : item.attachments || [];
+
     const to = (toRaw || [])
       .map((r) => (typeof r === "string" ? r : r.emailAddress))
       .filter((v): v is string => Boolean(v && v.trim()));
     const cc = (ccRaw || [])
       .map((r) => (typeof r === "string" ? r : r.emailAddress))
       .filter((v): v is string => Boolean(v && v.trim()));
-    const attachmentNames = (item.attachments || [])
+    const attachmentNames = (rawAttachments || [])
       .map((a) => (a && a.name ? a.name.trim() : ""))
       .filter(Boolean);
 

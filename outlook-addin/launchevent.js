@@ -1,8 +1,9 @@
 /* ramen legal Outlook Smart Alerts (OnMessageSend) handler.
  * Compatible with Outlook Mailbox 1.12+ (PromptUser soft-block) and 1.13+ (SendModeOverride).
+ * Registers inside Office.onReady and exports onMessageSendHandler globally for all Office JS runtimes.
  * Never logs or echoes raw privileged subject, body, or recipient text.
  */
-(function () {
+(function (root) {
   var DEFAULT_INTERNAL_DOMAINS = ["firm.example"];
 
   var EXPLICIT_PRIV_RE =
@@ -30,11 +31,13 @@
       }
       try {
         var cb = function (res) {
-          if (res && res.status === Office.AsyncResultStatus.Succeeded) {
-            resolve(res.value);
-          } else {
-            resolve(null);
-          }
+          var ok =
+            res &&
+            ((typeof Office !== "undefined" &&
+              Office.AsyncResultStatus &&
+              res.status === Office.AsyncResultStatus.Succeeded) ||
+              String(res.status || "").toLowerCase() === "succeeded");
+          resolve(ok ? res.value : null);
         };
         if (arg !== undefined) {
           target.getAsync(arg, cb);
@@ -47,28 +50,80 @@
     });
   }
 
+  function getAttachmentNamesAsync(item) {
+    return new Promise(function (resolve) {
+      if (item && typeof item.getAttachmentsAsync === "function") {
+        try {
+          item.getAttachmentsAsync(function (res) {
+            var ok =
+              res &&
+              ((typeof Office !== "undefined" &&
+                Office.AsyncResultStatus &&
+                res.status === Office.AsyncResultStatus.Succeeded) ||
+                String(res.status || "").toLowerCase() === "succeeded");
+            if (ok && Array.isArray(res.value)) {
+              resolve(
+                res.value.map(function (att) {
+                  return (att && att.name) || "";
+                }),
+              );
+              return;
+            }
+            resolve([]);
+          });
+          return;
+        } catch (_err) {
+          // Fall through to synchronous item.attachments when supported.
+        }
+      }
+      if (item && Array.isArray(item.attachments)) {
+        resolve(
+          item.attachments.map(function (att) {
+            return (att && att.name) || "";
+          }),
+        );
+        return;
+      }
+      resolve([]);
+    });
+  }
+
   function evaluateLocally(toList, ccList, subject, body, attachmentNames) {
     var internalSet = {};
     for (var i = 0; i < DEFAULT_INTERNAL_DOMAINS.length; i += 1) {
       internalSet[DEFAULT_INTERNAL_DOMAINS[i]] = true;
     }
 
-    var allRecipients = (toList || []).concat(ccList || []);
+    var toArr = Array.isArray(toList) ? toList : [];
+    var ccArr = Array.isArray(ccList) ? ccList : [];
     var externalCount = 0;
-    var internalCount = 0;
-    for (var r = 0; r < allRecipients.length; r += 1) {
-      var addr = typeof allRecipients[r] === "string" ? allRecipients[r] : allRecipients[r].emailAddress;
-      var domain = extractDomain(addr);
-      if (!domain) continue;
-      if (internalSet[domain]) {
-        internalCount += 1;
+    var toInternalCount = 0;
+
+    for (var t = 0; t < toArr.length; t += 1) {
+      var toAddr = typeof toArr[t] === "string" ? toArr[t] : toArr[t].emailAddress;
+      var toDomain = extractDomain(toAddr);
+      if (!toDomain) continue;
+      if (internalSet[toDomain]) {
+        toInternalCount += 1;
       } else {
         externalCount += 1;
       }
     }
 
+    for (var c = 0; c < ccArr.length; c += 1) {
+      var ccAddr = typeof ccArr[c] === "string" ? ccArr[c] : ccArr[c].emailAddress;
+      var ccDomain = extractDomain(ccAddr);
+      if (!ccDomain) continue;
+      if (!internalSet[ccDomain]) {
+        externalCount += 1;
+      }
+    }
+
     var hasExternal = externalCount > 0;
-    var mixed = hasExternal && internalCount > 0;
+    // Align with api/email_presend.py: flag mixed recipients when To: mixes internal and external
+    // addresses, while allowing a supervising partner in CC on an approved external email.
+    var mixed = hasExternal && toInternalCount > 0;
+
     var hasPrivText =
       EXPLICIT_PRIV_RE.test(subject || "") ||
       EXPLICIT_PRIV_RE.test(body || "") ||
@@ -110,7 +165,7 @@
         allowEvent: false,
         hardBlock: false,
         message:
-          "Review Recipient. This message mixes internal and external recipients. " +
+          "Review Recipient. To: mixes internal and external recipients. " +
           "Verify To and CC addresses before sending.",
       };
     }
@@ -143,7 +198,11 @@
 
   function onMessageSendHandler(event) {
     try {
-      var item = Office.context && Office.context.mailbox && Office.context.mailbox.item;
+      var item =
+        typeof Office !== "undefined" &&
+        Office.context &&
+        Office.context.mailbox &&
+        Office.context.mailbox.item;
       if (!item) {
         completeSmartAlert(event, {
           allowEvent: false,
@@ -154,21 +213,22 @@
         return;
       }
 
+      var textCoercion =
+        typeof Office !== "undefined" && Office.CoercionType ? Office.CoercionType.Text : "text";
+
       Promise.all([
         getAsyncValue(item.to),
         getAsyncValue(item.cc),
         getAsyncValue(item.subject),
-        getAsyncValue(item.body, Office.CoercionType ? Office.CoercionType.Text : "text"),
+        getAsyncValue(item.body, textCoercion),
+        getAttachmentNamesAsync(item),
       ])
         .then(function (values) {
           var toList = Array.isArray(values[0]) ? values[0] : [];
           var ccList = Array.isArray(values[1]) ? values[1] : [];
           var subject = typeof values[2] === "string" ? values[2] : "";
           var body = typeof values[3] === "string" ? values[3] : "";
-          var rawAttachments = Array.isArray(item.attachments) ? item.attachments : [];
-          var attachmentNames = rawAttachments.map(function (att) {
-            return (att && att.name) || "";
-          });
+          var attachmentNames = Array.isArray(values[4]) ? values[4] : [];
 
           var decision = evaluateLocally(toList, ccList, subject, body, attachmentNames);
           completeSmartAlert(event, decision);
@@ -191,7 +251,23 @@
     }
   }
 
-  if (typeof Office !== "undefined" && Office.actions && typeof Office.actions.associate === "function") {
-    Office.actions.associate("onMessageSendHandler", onMessageSendHandler);
+  // Export globally for Windows/Mac/Web JS runtimes.
+  if (root) {
+    root.onMessageSendHandler = onMessageSendHandler;
   }
-})();
+
+  function registerHandler() {
+    if (
+      typeof Office !== "undefined" &&
+      Office.actions &&
+      typeof Office.actions.associate === "function"
+    ) {
+      Office.actions.associate("onMessageSendHandler", onMessageSendHandler);
+    }
+  }
+
+  if (typeof Office !== "undefined" && typeof Office.onReady === "function") {
+    Office.onReady(registerHandler);
+  }
+  registerHandler();
+})(typeof globalThis !== "undefined" ? globalThis : window);

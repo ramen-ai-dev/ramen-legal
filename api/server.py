@@ -1,6 +1,7 @@
-"""Local-first FastAPI server serving the 5-route legal API, unified web/dist, and Word add-in assets.
+"""Local-first FastAPI server serving the 5-route legal API, unified web/dist, and Office add-in assets.
 
-Binds strictly to 127.0.0.1:8790 by default. Zero .env auto-loading.
+Binds strictly to loopback (127.0.0.1 / localhost) on port 8790 by default. Supports optional
+--https mode for Microsoft Word and Outlook on the Web sideloading. Zero .env auto-loading.
 """
 
 from __future__ import annotations
@@ -39,6 +40,9 @@ DEFAULT_WEB_PUBLIC = REPO_ROOT / "web" / "public"
 DEFAULT_WORD_ASSETS = REPO_ROOT / "word-addin" / "assets"
 DEFAULT_OUTLOOK_DIR = REPO_ROOT / "outlook-addin"
 DEFAULT_DATA_DIR = REPO_ROOT / "out" / "workbench_state"
+DEFAULT_DEV_CERT_DIR = Path.home() / ".office-addin-dev-certs"
+DEFAULT_SSL_CERT = DEFAULT_DEV_CERT_DIR / "localhost.crt"
+DEFAULT_SSL_KEY = DEFAULT_DEV_CERT_DIR / "localhost.key"
 
 
 def create_app(
@@ -51,6 +55,7 @@ def create_app(
     session_token: str | None = None,
     extra_allowed_hosts: Iterable[str] = (),
     extra_allowed_origins: Iterable[str] = (),
+    extra_frame_ancestors: Iterable[str] = (),
     monthly_limit: int = FREEMIUM_MONTHLY_LIMIT,
     clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
@@ -130,6 +135,7 @@ def create_app(
         session_token=token,
         allowed_hosts=allowed_hosts_for(host, port, extra_allowed_hosts),
         allowed_origins=allowed_origins_for(host, port, extra_allowed_origins),
+        extra_frame_ancestors=extra_frame_ancestors,
         max_body_bytes=MAX_BODY_BYTES,
         route_body_caps={
             "/api/precheck": MAX_BODY_BYTES,
@@ -155,8 +161,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run against live ramen__legal_workflow_invariance using process-env RAMEN_API_KEY.",
     )
-    parser.add_argument("--host", default=DEFAULT_HOST, help="Loopback bind host (default: 127.0.0.1).")
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_HOST,
+        help="Loopback bind host: 127.0.0.1 or localhost (default: 127.0.0.1).",
+    )
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind port (default: 8790).")
+    parser.add_argument(
+        "--https",
+        action="store_true",
+        help="Serve over HTTPS TLS using --ssl-cert and --ssl-key (required for Word/Outlook on the Web).",
+    )
+    parser.add_argument(
+        "--ssl-cert",
+        type=Path,
+        default=DEFAULT_SSL_CERT,
+        help="Path to TLS certificate PEM file (default: ~/.office-addin-dev-certs/localhost.crt).",
+    )
+    parser.add_argument(
+        "--ssl-key",
+        type=Path,
+        default=DEFAULT_SSL_KEY,
+        help="Path to TLS private key PEM file (default: ~/.office-addin-dev-certs/localhost.key).",
+    )
+    parser.add_argument(
+        "--allow-frame-ancestor",
+        action="append",
+        default=[],
+        help="Additional CSP frame-ancestor origin for local iframe verification.",
+    )
     parser.add_argument(
         "--data-dir",
         type=Path,
@@ -166,21 +199,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def resolve_tls_paths(args: argparse.Namespace) -> tuple[Path, Path]:
+    """Validate TLS certificate and key paths when --https is enabled."""
+    cert_path = Path(args.ssl_cert).expanduser()
+    key_path = Path(args.ssl_key).expanduser()
+    if not cert_path.is_file() or not key_path.is_file():
+        raise SystemExit(
+            f"HTTPS requires TLS certificate ({cert_path}) and private key ({key_path}). "
+            "Run 'npx office-addin-dev-certs install --days 30' or pass --ssl-cert and --ssl-key."
+        )
+    return cert_path, key_path
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if not is_loopback_host(args.host):
         raise SystemExit(
-            f"Refusing non-loopback bind host {args.host!r}; workbench binds strictly to 127.0.0.1."
+            f"Refusing non-loopback bind host {args.host!r}; workbench binds strictly to loopback."
         )
+    ssl_kwargs: dict[str, str] = {}
+    scheme = "http"
+    if args.https:
+        cert_path, key_path = resolve_tls_paths(args)
+        ssl_kwargs = {
+            "ssl_certfile": str(cert_path),
+            "ssl_keyfile": str(key_path),
+        }
+        scheme = "https"
+
     mode = "keyed" if args.keyed else "local"
     app = create_app(
         mode=mode,
         host=args.host,
         port=args.port,
         data_dir=args.data_dir,
+        extra_frame_ancestors=args.allow_frame_ancestor,
     )
-    print(f"ramen legal ({mode}) listening on http://{args.host}:{args.port}")
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    print(f"ramen legal ({mode}) listening on {scheme}://{args.host}:{args.port}")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info", **ssl_kwargs)
 
 
 if __name__ == "__main__":

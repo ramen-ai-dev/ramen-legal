@@ -415,6 +415,9 @@ export interface MailboxItemLike {
       cb: (res: OfficeAsyncResultLike<string>) => void,
     ) => void;
   };
+  getAttachmentsAsync?: (
+    cb: (res: OfficeAsyncResultLike<Array<{ name?: string }>>) => void,
+  ) => void;
   attachments?: Array<{ name?: string }>;
 }
 

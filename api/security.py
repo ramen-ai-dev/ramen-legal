@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 TOKEN_HEADER = "x-workbench-token"
@@ -20,6 +20,35 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
 MIN_BODY_BYTES = 4096
 MAX_BODY_BYTES = 65536
+
+OFFICE_WEB_FRAME_ANCESTORS: tuple[str, ...] = (
+    "'self'",
+    "https://*.officeapps.live.com",
+    "https://*.office.com",
+    "https://*.live.com",
+    "https://*.sharepoint.com",
+    "https://outlook.office365.com",
+)
+
+_OFFICE_STATIC_PREFIXES: tuple[str, ...] = (
+    "/word-addin/assets/",
+    "/outlook-addin/",
+)
+
+_OFFICE_WEB_EXACT_HOSTS: frozenset[str] = frozenset(
+    {
+        "office.com",
+        "live.com",
+        "outlook.office365.com",
+    }
+)
+
+_OFFICE_WEB_SUFFIXES: tuple[str, ...] = (
+    ".officeapps.live.com",
+    ".office.com",
+    ".live.com",
+    ".sharepoint.com",
+)
 
 
 class BodyTooLargeError(Exception):
@@ -100,6 +129,34 @@ def _normalize_origin(origin: str) -> str:
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
 
+def is_office_web_origin(origin: str) -> bool:
+    """Return True strictly for trusted Microsoft Office on the Web HTTPS origins."""
+    parsed = urlparse(origin.strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    hostname = parsed.hostname.lower().rstrip(".")
+    if hostname in _OFFICE_WEB_EXACT_HOSTS:
+        return True
+    return any(hostname.endswith(suffix) and len(hostname) > len(suffix) for suffix in _OFFICE_WEB_SUFFIXES)
+
+
+def is_office_static_asset_path(path: str) -> bool:
+    """Return True only for read-only Word/Outlook manifest static assets."""
+    return any(path.startswith(prefix) for prefix in _OFFICE_STATIC_PREFIXES)
+
+
+def build_frame_ancestors_csp(extra_ancestors: Iterable[str] = ()) -> str:
+    """Build strict Content-Security-Policy frame-ancestors header for Office on the Web."""
+    ancestors = list(OFFICE_WEB_FRAME_ANCESTORS)
+    for item in extra_ancestors:
+        cleaned = item.strip()
+        if cleaned and cleaned not in ancestors:
+            ancestors.append(cleaned)
+    return "frame-ancestors " + " ".join(ancestors)
+
+
 def inject_boot_payload(html: str, boot_data: Mapping[str, Any]) -> str:
     """Inject session token and boot metadata safely into served index.html."""
     serialized = json.dumps(boot_data, separators=(",", ":"), ensure_ascii=True)
@@ -113,7 +170,7 @@ def inject_boot_payload(html: str, boot_data: Mapping[str, Any]) -> str:
 
 
 class WorkbenchSecurityMiddleware:
-    """ASGI guard enforcing Host, Origin, X-Workbench-Token, and streaming body byte caps."""
+    """ASGI guard enforcing Host, Origin, Office iframe CSP/CORS, token, and body byte caps."""
 
     def __init__(
         self,
@@ -122,6 +179,7 @@ class WorkbenchSecurityMiddleware:
         session_token: str,
         allowed_hosts: frozenset[str],
         allowed_origins: frozenset[str],
+        extra_frame_ancestors: Iterable[str] = (),
         max_body_bytes: int = MAX_BODY_BYTES,
         route_body_caps: Mapping[str, int] | None = None,
     ) -> None:
@@ -133,6 +191,7 @@ class WorkbenchSecurityMiddleware:
         self.session_token = session_token
         self.allowed_hosts = allowed_hosts
         self.allowed_origins = allowed_origins
+        self.frame_ancestors_csp = build_frame_ancestors_csp(extra_frame_ancestors)
         self.max_body_bytes = max_body_bytes
         self.route_body_caps = dict(route_body_caps or {})
 
@@ -150,21 +209,63 @@ class WorkbenchSecurityMiddleware:
             await self._reject(send, 403, "invalid_host", "Request Host header is not allowed.")
             return
 
+        is_api = path.startswith("/api/")
+        is_office_static = is_office_static_asset_path(path) and method in {"GET", "HEAD", "OPTIONS"}
+
         origin_header = headers.get("origin", "").strip()
+        normalized_origin = _normalize_origin(origin_header) if origin_header else ""
+        cors_origin_to_echo: str | None = None
+
         if origin_header:
-            if _normalize_origin(origin_header) not in self.allowed_origins:
+            if normalized_origin in self.allowed_origins:
+                if is_office_static:
+                    cors_origin_to_echo = normalized_origin
+            elif is_office_static and is_office_web_origin(origin_header):
+                cors_origin_to_echo = normalized_origin
+            else:
                 await self._reject(send, 403, "invalid_origin", "Request Origin header is not allowed.")
                 return
 
-        sec_fetch_site = headers.get("sec-fetch-site", "").strip().lower()
-        if sec_fetch_site == "cross-site" and path.startswith("/api/"):
-            await self._reject(send, 403, "cross_site_blocked", "Cross-site API access is blocked.")
+        if is_office_static and method == "OPTIONS":
+            preflight_headers: dict[str, str] = {
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-cache",
+                "Vary": "Origin",
+            }
+            if cors_origin_to_echo:
+                preflight_headers["Access-Control-Allow-Origin"] = cors_origin_to_echo
+                preflight_headers["Access-Control-Allow-Methods"] = "GET, HEAD, OPTIONS"
+            resp = Response(status_code=204, headers=preflight_headers)
+            await resp(scope=scope, receive=receive, send=send)
             return
 
-        is_api = path.startswith("/api/")
+        sec_fetch_site = headers.get("sec-fetch-site", "").strip().lower()
+        provided_token = headers.get(TOKEN_HEADER, "")
+        token_valid = bool(provided_token) and hmac.compare_digest(provided_token, self.session_token)
+
         if is_api:
-            provided = headers.get(TOKEN_HEADER, "")
-            if not provided or not hmac.compare_digest(provided, self.session_token):
+            if sec_fetch_site == "cross-site":
+                # Inside a cross-site Office on the Web iframe, same-origin fetches from
+                # https://localhost:<port> carry Sec-Fetch-Site: cross-site.
+                # Require valid X-Workbench-Token AND exact loopback Origin on mutating calls
+                # (or absent/loopback Origin on safe GET reads, since browsers omit Origin on same-origin GET).
+                if not token_valid:
+                    await self._reject(
+                        send,
+                        403,
+                        "cross_site_blocked",
+                        "Cross-site API access requires a valid session token.",
+                    )
+                    return
+                if method not in {"GET", "HEAD"} and normalized_origin not in self.allowed_origins:
+                    await self._reject(
+                        send,
+                        403,
+                        "cross_site_blocked",
+                        "Cross-site mutating API requests require an exact loopback Origin.",
+                    )
+                    return
+            elif not token_valid:
                 await self._reject(send, 401, "invalid_token", "Missing or invalid X-Workbench-Token header.")
                 return
 
@@ -220,10 +321,22 @@ class WorkbenchSecurityMiddleware:
                     return {"type": "http.request", "body": buffered, "more_body": False}
                 return {"type": "http.disconnect"}
 
-            await self._call_with_security_headers(scope, replay_receive, send, is_api=is_api)
+            await self._call_with_security_headers(
+                scope,
+                replay_receive,
+                send,
+                is_api=is_api,
+                cors_origin=cors_origin_to_echo,
+            )
             return
 
-        await self._call_with_security_headers(scope, receive, send, is_api=is_api)
+        await self._call_with_security_headers(
+            scope,
+            receive,
+            send,
+            is_api=is_api,
+            cors_origin=cors_origin_to_echo,
+        )
 
     async def _call_with_security_headers(
         self,
@@ -232,6 +345,7 @@ class WorkbenchSecurityMiddleware:
         send: Send,
         *,
         is_api: bool,
+        cors_origin: str | None = None,
     ) -> None:
         async def send_wrapper(message: Message) -> None:
             if message["type"] == "http.response.start":
@@ -243,6 +357,13 @@ class WorkbenchSecurityMiddleware:
                         (b"cache-control", b"no-store" if is_api else b"no-cache"),
                     ]
                 )
+                if not is_api:
+                    raw_headers.append(
+                        (b"content-security-policy", self.frame_ancestors_csp.encode("latin-1"))
+                    )
+                if cors_origin:
+                    raw_headers.append((b"access-control-allow-origin", cors_origin.encode("latin-1")))
+                    raw_headers.append((b"vary", b"Origin"))
                 message = {**message, "headers": raw_headers}
             await send(message)
 
