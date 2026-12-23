@@ -3,6 +3,7 @@ export type VerdictType = "ALLOW" | "BLOCK" | "HOLD";
 export type DocumentStatus = "Verified" | "Flagged" | "Unverified: Manual Review";
 export type CitationStatus = "Verified" | "Not Found" | "Unverified";
 export type HostKind = "word" | "outlook" | "browser";
+export type DeploymentMode = "local" | "hosted";
 export type ActiveView = "review" | "findings" | "record";
 export type ReviewSurface = "document" | "email";
 
@@ -70,6 +71,7 @@ export interface SampleDocument {
 
 export interface BootPayload {
   token: string;
+  deploymentMode?: DeploymentMode;
   mode: "local" | "keyed";
   vertical: string;
   version: string;
@@ -78,6 +80,9 @@ export interface BootPayload {
   emailScenarios?: EmailPreSendScenario[];
   sampleDocument?: SampleDocument;
   defaultInternalDomains?: string[];
+  publicOrigin?: string;
+  clerkPublishableKey?: string;
+  clerkFrontendApiUrl?: string;
 }
 
 export interface DocSectionMeta {
@@ -421,16 +426,36 @@ export interface MailboxItemLike {
   attachments?: Array<{ name?: string }>;
 }
 
+export interface OfficeDialogLike {
+  addEventHandler: (
+    eventType: string,
+    handler: (arg: { message?: string; error?: number }) => void,
+  ) => void;
+  close: () => void;
+}
+
 declare global {
   interface Window {
     __WORKBENCH_BOOT__?: BootPayload;
     Office?: {
-      AsyncResultStatus?: { Succeeded: string };
+      AsyncResultStatus?: { Succeeded: string; Failed?: string };
       CoercionType?: { Text: string };
+      EventType?: {
+        DialogMessageReceived?: string;
+        DialogEventReceived?: string;
+      };
       context?: {
         host?: string;
         mailbox?: {
           item?: MailboxItemLike;
+        };
+        ui?: {
+          displayDialogAsync?: (
+            startAddress: string,
+            options: { height?: number; width?: number; displayInIframe?: boolean },
+            callback: (res: OfficeAsyncResultLike<OfficeDialogLike>) => void,
+          ) => void;
+          messageParent?: (message: string) => void;
         };
         requirements?: {
           isSetSupported?: (name: string, minVersion: string) => boolean;

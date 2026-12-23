@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    name: Python Tests (3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run offline pytest suite
+        run: uv run pytest -q
+
+  frontend-build:
+    name: Frontend Typecheck & Vite Build (Node 24)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Typecheck TypeScript
+        working-directory: web
+        run: npx tsc --noEmit
+
+      - name: Build production bundle
+        working-directory: web
+        run: npm run build
+
+  manifest-validate:
+    name: Microsoft Office Manifest Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Validate Word dev manifest
+        run: npx --yes office-addin-manifest validate word-addin/manifest.xml
+
+      - name: Validate Word production manifest
+        run: npx --yes office-addin-manifest validate word-addin/manifest.prod.xml
+
+      - name: Validate Outlook dev manifest
+        run: npx --yes office-addin-manifest validate outlook-addin/manifest.xml
+
+      - name: Validate Outlook production manifest
+        run: npx --yes office-addin-manifest validate outlook-addin/manifest.prod.xml
+
+  docker-build:
+    name: Docker Build & Hosted Health/Auth Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build production image
+        run: docker build -t ramen-legal:ci .
+
+      - name: Verify container /health 200 and unauth /api/usage 401
+        run: |
+          docker run -d --name ramen-legal-ci -p 18080:8080 \
+            -e CLERK_JWKS_URL=https://clerk.example/.well-known/jwks.json \
+            -e CLERK_ISSUER=https://clerk.example \
+            -e RAMEN_PUBLIC_ORIGIN=https://legal.ramenai.dev \
+            ramen-legal:ci
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18080/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          HEALTH_BODY="$(curl -fsS http://127.0.0.1:18080/health)"
+          echo "Health response: ${HEALTH_BODY}"
+          echo "${HEALTH_BODY}" | grep -q '"status":"ok"'
+          echo "${HEALTH_BODY}" | grep -q '"mode":"hosted"'
+
+          UNAUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' \
+            -H 'Host: legal.ramenai.dev' \
+            -H 'X-Forwarded-Proto: https' \
+            http://127.0.0.1:18080/api/usage)"
+          echo "Unauthenticated /api/usage HTTP status: ${UNAUTH_CODE}"
+          test "${UNAUTH_CODE}" = "401"
+
+          MANIFEST_CODE="$(curl -s -o /dev/null -w '%{http_code}' \
+            -H 'Host: legal.ramenai.dev' \
+            -H 'X-Forwarded-Proto: https' \
+            http://127.0.0.1:18080/word-addin/manifest.prod.xml)"
+          echo "Production Word manifest HTTP status: ${MANIFEST_CODE}"
+          test "${MANIFEST_CODE}" = "200"
+
+      - name: Stop CI container
+        if: always()
+        run: docker rm -f ramen-legal-ci || true

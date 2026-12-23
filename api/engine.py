@@ -83,7 +83,7 @@ from api.scenarios import (
     seed_legal_ledger,
 )
 from api.security import ensure_private_dir, ensure_private_file
-from api.usage_store import FREEMIUM_MONTHLY_LIMIT, SqliteUsageStore
+from api.usage_store import FREEMIUM_MONTHLY_LIMIT, LOCAL_USER_DIGEST, SqliteUsageStore
 
 _CITE_COUNT_RE = re.compile(
     r"(?i)(?:\[(?:cite|citation(?:\s+needed)?|insert\s+cite(?:ation)?|case\s+cite|tbd\s*[-_ ]*cite|authority\s+tbd)\]|"
@@ -1041,9 +1041,10 @@ class LegalWorkbenchService:
         include_repair_trace: bool = False,
         verify_citations_live: bool = False,
         email_context: Mapping[str, Any] | None = None,
+        user_digest: str = LOCAL_USER_DIGEST,
     ) -> tuple[int, dict[str, Any]]:
         """Execute a real imported legal gate plus local doc/email intelligence and remediation."""
-        allowed_quota, usage_snap = self._usage.consume_if_available()
+        allowed_quota, usage_snap = self._usage.consume_if_available(user_digest=user_digest)
         if not allowed_quota:
             return (
                 429,
@@ -1149,6 +1150,7 @@ class LegalWorkbenchService:
         result = self._run_gate_once(gate_name, gate_payload)
         self._usage.record_receipt_meta(
             request_id=result["request_id"],
+            user_digest=user_digest,
             gate=gate_name,
             scenario_id=scenario_id,
             mode=self.mode,
@@ -1303,14 +1305,17 @@ class LegalWorkbenchService:
         )
 
     # 3. GET /api/audit
-    def audit(self) -> dict[str, Any]:
+    def audit(self, *, user_digest: str = LOCAL_USER_DIGEST) -> dict[str, Any]:
         """Return verified SHA-256 DecisionJournal entries and offline Ed25519 receipt verification status."""
         count, head_hash = self._journal.head()
         verification = verify_journal(self.journal_path) if self.journal_path.exists() else None
         chain_valid = bool(verification.ok) if verification is not None else True
         chain_problems = [verification.problem] if (verification is not None and verification.problem) else []
 
-        receipt_records = self._usage.list_receipt_records()
+        scoped = user_digest != LOCAL_USER_DIGEST
+        receipt_records = self._usage.list_receipt_records(
+            user_digest=user_digest if scoped else None
+        )
         public_keys = self._receipt_public_keys
 
         entries_out: list[dict[str, Any]] = []
@@ -1318,6 +1323,8 @@ class LegalWorkbenchService:
         for entry in self._journal.entries():
             req_id = entry.get("request_id")
             meta = receipt_records.get(str(req_id)) if req_id else None
+            if scoped and meta is None:
+                continue
             offline_ed25519_status = "not_applicable"
             offline_ed25519_reason: str | None = None
             receipt_envelope = meta["receipt"] if meta else None
@@ -1396,11 +1403,11 @@ class LegalWorkbenchService:
         }
 
     # 5. GET /api/usage
-    def usage(self) -> dict[str, Any]:
+    def usage(self, *, user_digest: str = LOCAL_USER_DIGEST) -> dict[str, Any]:
         """Return monthly UTC freemium evaluation quota and Enterprise upgrade CTA."""
         return {
             "vertical": "legal",
             "mode": self.mode,
-            **self._usage.get_usage().to_dict(),
+            **self._usage.get_usage(user_digest=user_digest).to_dict(),
             "non_advisory_notice": NON_ADVISORY_NOTICE,
         }

@@ -1,4 +1,4 @@
-"""Reusable local-first security middleware and file-permission guards for vertical workbenches."""
+"""Dual-mode security middleware and file-permission guards for local and hosted workbenches."""
 
 from __future__ import annotations
 
@@ -9,17 +9,20 @@ import os
 import secrets
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from api.auth import AuthError, ClerkJwksVerifier, SlidingWindowRateLimiter
 
 TOKEN_HEADER = "x-workbench-token"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
 MIN_BODY_BYTES = 4096
 MAX_BODY_BYTES = 65536
+DEFAULT_PUBLIC_ORIGIN = "https://legal.ramenai.dev"
 
 OFFICE_WEB_FRAME_ANCESTORS: tuple[str, ...] = (
     "'self'",
@@ -32,6 +35,7 @@ OFFICE_WEB_FRAME_ANCESTORS: tuple[str, ...] = (
 
 _OFFICE_STATIC_PREFIXES: tuple[str, ...] = (
     "/word-addin/assets/",
+    "/word-addin/manifest",
     "/outlook-addin/",
 )
 
@@ -56,7 +60,7 @@ class BodyTooLargeError(Exception):
 
 
 def generate_session_token() -> str:
-    """Return a high-entropy URL-safe session token for browser-to-API authentication."""
+    """Return a high-entropy URL-safe session token for local browser-to-API authentication."""
     return secrets.token_urlsafe(32)
 
 
@@ -106,6 +110,21 @@ def allowed_hosts_for(host: str, port: int, extra_hosts: Iterable[str] = ()) -> 
     return frozenset(hosts)
 
 
+def hosted_allowed_hosts(public_origin: str, extra_hosts: Iterable[str] = ()) -> frozenset[str]:
+    """Build strict Host allowlist for hosted mode from public origin plus any explicit overrides."""
+    parsed = urlparse(public_origin.strip())
+    hosts: set[str] = set()
+    if parsed.netloc:
+        hosts.add(parsed.netloc.lower())
+    if parsed.hostname:
+        hosts.add(parsed.hostname.lower())
+    for item in extra_hosts:
+        cleaned = item.strip().lower()
+        if cleaned:
+            hosts.add(cleaned)
+    return frozenset(hosts)
+
+
 def allowed_origins_for(host: str, port: int, extra_origins: Iterable[str] = ()) -> frozenset[str]:
     """Build exact Origin allowlist for loopback local serving (HTTP and HTTPS)."""
     base_hosts = {"127.0.0.1", "localhost", host.strip().lower()}
@@ -119,6 +138,19 @@ def allowed_origins_for(host: str, port: int, extra_origins: Iterable[str] = ())
         cleaned = item.strip().rstrip("/").lower()
         if cleaned:
             origins.add(cleaned)
+    return frozenset(origins)
+
+
+def hosted_allowed_origins(public_origin: str, extra_origins: Iterable[str] = ()) -> frozenset[str]:
+    """Build strict Origin allowlist for hosted mode."""
+    origins: set[str] = set()
+    norm = _normalize_origin(public_origin)
+    if norm:
+        origins.add(norm)
+    for item in extra_origins:
+        n = _normalize_origin(item)
+        if n:
+            origins.add(n)
     return frozenset(origins)
 
 
@@ -158,9 +190,8 @@ def build_frame_ancestors_csp(extra_ancestors: Iterable[str] = ()) -> str:
 
 
 def inject_boot_payload(html: str, boot_data: Mapping[str, Any]) -> str:
-    """Inject session token and boot metadata safely into served index.html."""
+    """Inject boot metadata safely into served index.html."""
     serialized = json.dumps(boot_data, separators=(",", ":"), ensure_ascii=True)
-    # Escape closing script sequences inside JSON string values.
     safe_json = serialized.replace("</", "<\\/")
     script_tag = f'<script>window.__WORKBENCH_BOOT__={safe_json};</script>'
     marker = "</head>"
@@ -169,29 +200,55 @@ def inject_boot_payload(html: str, boot_data: Mapping[str, Any]) -> str:
     return f"{script_tag}\n{html}"
 
 
+def _extract_client_ip(scope: Scope, headers: Mapping[str, str], *, trust_proxy: bool) -> str:
+    if trust_proxy:
+        fly_ip = headers.get("fly-client-ip", "").strip()
+        if fly_ip:
+            return fly_ip
+        xff = headers.get("x-forwarded-for", "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+    client = scope.get("client")
+    if client and isinstance(client, (tuple, list)) and client[0]:
+        return str(client[0])
+    return "unknown"
+
+
 class WorkbenchSecurityMiddleware:
-    """ASGI guard enforcing Host, Origin, Office iframe CSP/CORS, token, and body byte caps."""
+    """ASGI guard enforcing Host, Origin, Office iframe CSP/CORS, auth, rate limits, and body caps."""
 
     def __init__(
         self,
         app: ASGIApp,
         *,
-        session_token: str,
+        deployment_mode: Literal["local", "hosted"] = "local",
+        session_token: str | None = None,
+        jwt_verifier: ClerkJwksVerifier | None = None,
         allowed_hosts: frozenset[str],
         allowed_origins: frozenset[str],
         extra_frame_ancestors: Iterable[str] = (),
+        ip_rate_limiter: SlidingWindowRateLimiter | None = None,
+        user_rate_limiter: SlidingWindowRateLimiter | None = None,
+        require_https_proxy: bool = False,
         max_body_bytes: int = MAX_BODY_BYTES,
         route_body_caps: Mapping[str, int] | None = None,
     ) -> None:
-        if not session_token:
-            raise ValueError("session_token must be non-empty")
+        if deployment_mode == "local" and not session_token:
+            raise ValueError("session_token must be non-empty in local mode")
+        if deployment_mode == "hosted" and jwt_verifier is None:
+            raise ValueError("jwt_verifier must be configured in hosted mode")
         if max_body_bytes < MIN_BODY_BYTES or max_body_bytes > MAX_BODY_BYTES:
             raise ValueError(f"max_body_bytes must be between {MIN_BODY_BYTES} and {MAX_BODY_BYTES}")
         self.app = app
-        self.session_token = session_token
+        self.deployment_mode = deployment_mode
+        self.session_token = session_token or ""
+        self.jwt_verifier = jwt_verifier
         self.allowed_hosts = allowed_hosts
         self.allowed_origins = allowed_origins
         self.frame_ancestors_csp = build_frame_ancestors_csp(extra_frame_ancestors)
+        self.ip_rate_limiter = ip_rate_limiter
+        self.user_rate_limiter = user_rate_limiter
+        self.require_https_proxy = require_https_proxy
         self.max_body_bytes = max_body_bytes
         self.route_body_caps = dict(route_body_caps or {})
 
@@ -204,6 +261,11 @@ class WorkbenchSecurityMiddleware:
         path: str = scope.get("path", "")
         method: str = scope.get("method", "GET").upper()
 
+        # Public container / Fly.io health probe bypasses Host allowlist and returns zero sensitive data.
+        if path == "/health" and method in {"GET", "HEAD"}:
+            await self._call_with_security_headers(scope, receive, send, is_api=True)
+            return
+
         host_header = headers.get("host", "").strip().lower()
         if host_header not in self.allowed_hosts:
             await self._reject(send, 403, "invalid_host", "Request Host header is not allowed.")
@@ -211,6 +273,17 @@ class WorkbenchSecurityMiddleware:
 
         is_api = path.startswith("/api/")
         is_office_static = is_office_static_asset_path(path) and method in {"GET", "HEAD", "OPTIONS"}
+
+        if self.deployment_mode == "hosted" and is_api and self.require_https_proxy:
+            forwarded_proto = headers.get("x-forwarded-proto", "").strip().lower()
+            if forwarded_proto and forwarded_proto != "https":
+                await self._reject(
+                    send,
+                    403,
+                    "https_required",
+                    "Hosted API requests must arrive over HTTPS.",
+                )
+                return
 
         origin_header = headers.get("origin", "").strip()
         normalized_origin = _normalize_origin(origin_header) if origin_header else ""
@@ -240,34 +313,90 @@ class WorkbenchSecurityMiddleware:
             return
 
         sec_fetch_site = headers.get("sec-fetch-site", "").strip().lower()
-        provided_token = headers.get(TOKEN_HEADER, "")
-        token_valid = bool(provided_token) and hmac.compare_digest(provided_token, self.session_token)
+        scope.setdefault("state", {})
 
         if is_api:
-            if sec_fetch_site == "cross-site":
-                # Inside a cross-site Office on the Web iframe, same-origin fetches from
-                # https://localhost:<port> carry Sec-Fetch-Site: cross-site.
-                # Require valid X-Workbench-Token AND exact loopback Origin on mutating calls
-                # (or absent/loopback Origin on safe GET reads, since browsers omit Origin on same-origin GET).
-                if not token_valid:
+            if self.deployment_mode == "hosted":
+                if self.ip_rate_limiter is not None:
+                    client_ip = _extract_client_ip(scope, headers, trust_proxy=True)
+                    ok_ip, retry_after = self.ip_rate_limiter.check(f"ip:{client_ip}")
+                    if not ok_ip:
+                        await self._reject(
+                            send,
+                            429,
+                            "rate_limit_exceeded",
+                            "Too many requests from this IP address. Please retry shortly.",
+                            extra_headers={"Retry-After": str(retry_after)},
+                        )
+                        return
+
+                assert self.jwt_verifier is not None
+                try:
+                    identity = self.jwt_verifier.verify_bearer_header(headers.get("authorization"))
+                except AuthError as exc:
                     await self._reject(
                         send,
-                        403,
-                        "cross_site_blocked",
-                        "Cross-site API access requires a valid session token.",
+                        401,
+                        "unauthorized",
+                        str(exc),
+                        extra_headers={"WWW-Authenticate": 'Bearer realm="ramen-legal"'},
                     )
                     return
-                if method not in {"GET", "HEAD"} and normalized_origin not in self.allowed_origins:
+
+                if sec_fetch_site == "cross-site" and method not in {"GET", "HEAD"}:
+                    if normalized_origin not in self.allowed_origins:
+                        await self._reject(
+                            send,
+                            403,
+                            "cross_site_blocked",
+                            "Cross-site mutating API requests require an allowed Origin.",
+                        )
+                        return
+
+                if self.user_rate_limiter is not None:
+                    ok_user, retry_after = self.user_rate_limiter.check(f"user:{identity.user_digest}")
+                    if not ok_user:
+                        await self._reject(
+                            send,
+                            429,
+                            "rate_limit_exceeded",
+                            "Per-user rate limit reached. Please wait before retrying.",
+                            extra_headers={"Retry-After": str(retry_after)},
+                        )
+                        return
+
+                scope["state"]["user_digest"] = identity.user_digest
+            else:
+                provided_token = headers.get(TOKEN_HEADER, "")
+                token_valid = bool(provided_token) and hmac.compare_digest(
+                    provided_token, self.session_token
+                )
+                if sec_fetch_site == "cross-site":
+                    if not token_valid:
+                        await self._reject(
+                            send,
+                            403,
+                            "cross_site_blocked",
+                            "Cross-site API access requires a valid session token.",
+                        )
+                        return
+                    if method not in {"GET", "HEAD"} and normalized_origin not in self.allowed_origins:
+                        await self._reject(
+                            send,
+                            403,
+                            "cross_site_blocked",
+                            "Cross-site mutating API requests require an exact loopback Origin.",
+                        )
+                        return
+                elif not token_valid:
                     await self._reject(
                         send,
-                        403,
-                        "cross_site_blocked",
-                        "Cross-site mutating API requests require an exact loopback Origin.",
+                        401,
+                        "invalid_token",
+                        "Missing or invalid X-Workbench-Token header.",
                     )
                     return
-            elif not token_valid:
-                await self._reject(send, 401, "invalid_token", "Missing or invalid X-Workbench-Token header.")
-                return
+                scope["state"]["user_digest"] = "local"
 
         body_cap = self.route_body_caps.get(path, self.max_body_bytes)
         if body_cap > self.max_body_bytes:
@@ -357,6 +486,10 @@ class WorkbenchSecurityMiddleware:
                         (b"cache-control", b"no-store" if is_api else b"no-cache"),
                     ]
                 )
+                if self.deployment_mode == "hosted":
+                    raw_headers.append(
+                        (b"strict-transport-security", b"max-age=31536000; includeSubDomains")
+                    )
                 if not is_api:
                     raw_headers.append(
                         (b"content-security-policy", self.frame_ancestors_csp.encode("latin-1"))
@@ -369,14 +502,25 @@ class WorkbenchSecurityMiddleware:
 
         await self.app(scope, receive, send_wrapper)
 
-    async def _reject(self, send: Send, status_code: int, code: str, detail: str) -> None:
+    async def _reject(
+        self,
+        send: Send,
+        status_code: int,
+        code: str,
+        detail: str,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        resp_headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        }
+        if extra_headers:
+            resp_headers.update(extra_headers)
         response = JSONResponse(
             status_code=status_code,
             content={"error": code, "detail": detail},
-            headers={
-                "X-Content-Type-Options": "nosniff",
-                "Cache-Control": "no-store",
-            },
+            headers=resp_headers,
         )
         await response(scope={"type": "http"}, receive=self._empty_receive, send=send)
 

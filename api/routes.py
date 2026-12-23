@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.engine import LegalWorkbenchService
+from api.usage_store import LOCAL_USER_DIGEST
 
 
 class EmailContext(BaseModel):
@@ -45,6 +46,11 @@ class EvaluateRequest(BaseModel):
     email_context: EmailContext | None = None
 
 
+def _request_user_digest(request: Request) -> str:
+    raw = getattr(request.state, "user_digest", LOCAL_USER_DIGEST)
+    return str(raw) if raw else LOCAL_USER_DIGEST
+
+
 def build_workbench_router(service: LegalWorkbenchService) -> APIRouter:
     """Register strictly the 5 standardized vertical governance endpoints."""
     router = APIRouter(prefix="/api", tags=["legal-governance"])
@@ -60,7 +66,8 @@ def build_workbench_router(service: LegalWorkbenchService) -> APIRouter:
         )
 
     @router.post("/evaluate")
-    def post_evaluate(body: EvaluateRequest) -> JSONResponse:
+    def post_evaluate(body: EvaluateRequest, request: Request) -> JSONResponse:
+        user_digest = _request_user_digest(request)
         try:
             status_code, payload = service.evaluate(
                 gate=body.gate,
@@ -72,6 +79,7 @@ def build_workbench_router(service: LegalWorkbenchService) -> APIRouter:
                 include_repair_trace=body.include_repair_trace,
                 verify_citations_live=body.verify_citations,
                 email_context=body.email_context.model_dump() if body.email_context else None,
+                user_digest=user_digest,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
@@ -80,15 +88,15 @@ def build_workbench_router(service: LegalWorkbenchService) -> APIRouter:
         return JSONResponse(status_code=status_code, content=payload)
 
     @router.get("/audit")
-    def get_audit() -> dict[str, Any]:
-        return service.audit()
+    def get_audit(request: Request) -> dict[str, Any]:
+        return service.audit(user_digest=_request_user_digest(request))
 
     @router.get("/shadow-report")
     def get_shadow_report() -> dict[str, Any]:
         return service.shadow_report()
 
     @router.get("/usage")
-    def get_usage() -> dict[str, Any]:
-        return service.usage()
+    def get_usage(request: Request) -> dict[str, Any]:
+        return service.usage(user_digest=_request_user_digest(request))
 
     return router

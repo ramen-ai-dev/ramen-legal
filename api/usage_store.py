@@ -1,4 +1,8 @@
-"""Monthly UTC freemium usage quota and digest-only receipt metadata store (0o600 SQLite)."""
+"""Monthly UTC freemium usage quota and digest-only receipt metadata store (0o600 SQLite).
+
+In --mode local, quotas use user_digest="local". In --mode hosted, quotas are isolated per
+authenticated user using SHA-256(sub) digests only (zero raw emails or PII persisted).
+"""
 
 from __future__ import annotations
 
@@ -16,6 +20,7 @@ from api.security import ensure_private_dir, ensure_private_file
 FREEMIUM_MONTHLY_LIMIT = 20
 ENTERPRISE_UPGRADE_URL = "https://ramenai.dev/solutions/legal"
 ENTERPRISE_CONTACT_MAILTO = "mailto:contact@ramenai.dev"
+LOCAL_USER_DIGEST = "local"
 
 
 def utc_month_key(now: datetime) -> str:
@@ -68,10 +73,11 @@ class UsageSnapshot:
 
 
 class SqliteUsageStore:
-    """Thread-safe 0o600 SQLite store for monthly UTC quotas and digest-only receipt metadata.
+    """Thread-safe 0o600 SQLite store for per-user monthly UTC quotas and digest-only receipts.
 
-    Stores zero raw document or privileged text. Only counts, timestamps, SHA-256 digests,
-    statutory anchor labels, and Schema V5 receipt envelopes (which contain payload_hash only).
+    Stores zero raw document text, zero raw emails, and zero raw privileged text.
+    Only SHA-256 user digests, counts, timestamps, SHA-256 payload digests, statutory anchor
+    labels, and Schema V5 receipt envelopes (which contain payload_hash only).
     """
 
     def __init__(
@@ -100,14 +106,17 @@ class SqliteUsageStore:
                 PRAGMA journal_mode = WAL;
                 PRAGMA synchronous = FULL;
 
-                CREATE TABLE IF NOT EXISTS monthly_usage (
-                    period_utc TEXT PRIMARY KEY,
+                CREATE TABLE IF NOT EXISTS user_monthly_usage (
+                    user_digest TEXT NOT NULL,
+                    period_utc TEXT NOT NULL,
                     eval_count INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_digest, period_utc)
                 );
 
                 CREATE TABLE IF NOT EXISTS receipt_records (
                     request_id TEXT PRIMARY KEY,
+                    user_digest TEXT NOT NULL DEFAULT 'local',
                     created_at TEXT NOT NULL,
                     gate TEXT NOT NULL,
                     scenario_id TEXT,
@@ -123,6 +132,31 @@ class SqliteUsageStore:
                 );
                 """
             )
+
+            # Seamless migration for existing M1-M3 local SQLite databases.
+            tables = {
+                row["name"]
+                for row in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "monthly_usage" in tables:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO user_monthly_usage (user_digest, period_utc, eval_count, updated_at)
+                    SELECT 'local', period_utc, eval_count, updated_at FROM monthly_usage
+                    """
+                )
+
+            cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(receipt_records)").fetchall()
+            }
+            if "user_digest" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE receipt_records ADD COLUMN user_digest TEXT NOT NULL DEFAULT 'local'"
+                )
+
             self._conn.commit()
             ensure_private_file(self._path)
 
@@ -155,26 +189,28 @@ class SqliteUsageStore:
             cta_message=cta_message,
         )
 
-    def get_usage(self) -> UsageSnapshot:
+    def get_usage(self, user_digest: str = LOCAL_USER_DIGEST) -> UsageSnapshot:
         now = self._now()
         period = utc_month_key(now)
+        key = user_digest or LOCAL_USER_DIGEST
         with self._lock:
             row = self._conn.execute(
-                "SELECT eval_count FROM monthly_usage WHERE period_utc = ?",
-                (period,),
+                "SELECT eval_count FROM user_monthly_usage WHERE user_digest = ? AND period_utc = ?",
+                (key, period),
             ).fetchone()
             used = int(row["eval_count"]) if row is not None else 0
         return self._build_snapshot(used, now)
 
-    def consume_if_available(self) -> tuple[bool, UsageSnapshot]:
-        """Atomically increment monthly evaluation count when below limit."""
+    def consume_if_available(self, user_digest: str = LOCAL_USER_DIGEST) -> tuple[bool, UsageSnapshot]:
+        """Atomically increment monthly evaluation count for user_digest when below limit."""
         now = self._now()
         period = utc_month_key(now)
         ts = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        key = user_digest or LOCAL_USER_DIGEST
         with self._lock:
             row = self._conn.execute(
-                "SELECT eval_count FROM monthly_usage WHERE period_utc = ?",
-                (period,),
+                "SELECT eval_count FROM user_monthly_usage WHERE user_digest = ? AND period_utc = ?",
+                (key, period),
             ).fetchone()
             used = int(row["eval_count"]) if row is not None else 0
             if used >= self._monthly_limit:
@@ -182,13 +218,13 @@ class SqliteUsageStore:
             new_used = used + 1
             self._conn.execute(
                 """
-                INSERT INTO monthly_usage (period_utc, eval_count, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(period_utc) DO UPDATE SET
+                INSERT INTO user_monthly_usage (user_digest, period_utc, eval_count, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_digest, period_utc) DO UPDATE SET
                     eval_count = excluded.eval_count,
                     updated_at = excluded.updated_at
                 """,
-                (period, new_used, ts),
+                (key, period, new_used, ts),
             )
             self._conn.commit()
             ensure_private_file(self._path)
@@ -198,6 +234,7 @@ class SqliteUsageStore:
         self,
         *,
         request_id: str,
+        user_digest: str = LOCAL_USER_DIGEST,
         gate: str,
         scenario_id: str | None,
         mode: str,
@@ -209,8 +246,9 @@ class SqliteUsageStore:
         statutory_anchors: Sequence[str],
         receipt: Mapping[str, Any] | None,
     ) -> None:
-        """Persist digest-only Schema V5 receipt metadata (never raw text)."""
+        """Persist digest-only Schema V5 receipt metadata (never raw text or raw email)."""
         ts = self._now().strftime("%Y-%m-%dT%H:%M:%SZ")
+        key = user_digest or LOCAL_USER_DIGEST
         receipt_json: str | None = None
         kid: str | None = None
         if isinstance(receipt, Mapping) and receipt.get("canonical_payload"):
@@ -230,13 +268,14 @@ class SqliteUsageStore:
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO receipt_records (
-                    request_id, created_at, gate, scenario_id, mode, verdict, layer,
+                    request_id, user_digest, created_at, gate, scenario_id, mode, verdict, layer,
                     receipt_id, payload_hash, receipt_verified, statutory_anchors_json,
                     receipt_json, public_key_kid
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     request_id,
+                    key,
                     ts,
                     gate,
                     scenario_id,
@@ -254,18 +293,25 @@ class SqliteUsageStore:
             self._conn.commit()
             ensure_private_file(self._path)
 
-    def list_receipt_records(self) -> dict[str, dict[str, Any]]:
-        """Return receipt records keyed by request_id."""
+    def list_receipt_records(self, *, user_digest: str | None = None) -> dict[str, dict[str, Any]]:
+        """Return receipt records keyed by request_id, optionally scoped to one user_digest."""
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM receipt_records ORDER BY created_at DESC"
-            ).fetchall()
+            if user_digest is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM receipt_records WHERE user_digest = ? ORDER BY created_at DESC",
+                    (user_digest,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM receipt_records ORDER BY created_at DESC"
+                ).fetchall()
         out: dict[str, dict[str, Any]] = {}
         for row in rows:
             receipt = json.loads(row["receipt_json"]) if row["receipt_json"] else None
             anchors = json.loads(row["statutory_anchors_json"]) if row["statutory_anchors_json"] else []
             out[str(row["request_id"])] = {
                 "request_id": str(row["request_id"]),
+                "user_digest": str(row["user_digest"]),
                 "created_at": str(row["created_at"]),
                 "gate": str(row["gate"]),
                 "scenario_id": row["scenario_id"],

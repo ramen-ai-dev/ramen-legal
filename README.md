@@ -26,17 +26,23 @@ Pre-filing and pre-send safety check API, Microsoft Word and Outlook add-ins, an
 
 | Variable | Purpose |
 |---|---|
-| `RAMEN_API_KEY` | Required only in `--keyed` mode for live `ramen__legal_workflow_invariance` evaluations on `https://api.ramenai.dev`. |
+| `RAMEN_API_KEY` | Required in `--keyed` mode (and hosted production) for live `ramen__legal_workflow_invariance` evaluations on `https://api.ramenai.dev`. |
 | `RAMEN_INTERNAL_DOMAINS` | Optional comma-separated list of firm internal email domains added to the default `firm.example`. |
 | `COURTLISTENER_API_TOKEN` | Optional free CourtListener REST v4 token (`Authorization: Token`) for live case-law verification (graceful `Unverified` fallback when omitted). |
 | `GOVINFO_API_KEY` | Optional free GovInfo API key (`X-Api-Key`) for live U.S. Code verification (graceful `Unverified` fallback when omitted). |
+| `RAMEN_LEGAL_DATA_DIR` | Private `0o700` state directory for digest-only SQLite quota and audit stores (defaults to `/data` in Docker/Fly.io and `out/workbench_state` locally). |
+| `RAMEN_PUBLIC_ORIGIN` | Public HTTPS origin in `--mode hosted` (default `https://legal.ramenai.dev`). |
+| `CLERK_JWKS_URL` | Isolated Clerk application JWKS URL (required in `--mode hosted`, RS256 verification). |
+| `CLERK_ISSUER` | Isolated Clerk JWT issuer URL (required in `--mode hosted`). |
+| `CLERK_AUDIENCE` | Optional expected JWT `aud` claim in `--mode hosted`. |
+| `CLERK_PUBLISHABLE_KEY` | Isolated Clerk publishable key used by `/auth/dialog` in `--mode hosted`. |
+| `CLERK_FRONTEND_API_URL` | Isolated Clerk Frontend API origin used by `/auth/dialog` in `--mode hosted`. |
 
 ## Security & Privacy Defaults
 
-- Binds strictly to `127.0.0.1:8790` (rejects non-loopback hosts).
-- Enforces `Host`, `Origin`, `Sec-Fetch-Site`, and `X-Workbench-Token` (`hmac.compare_digest`) guards plus a streaming `64 KB` body cap.
-- Enforces `0o700` state directory and `0o600` SQLite/JSONL file permissions.
-- Enforces `block_store_arguments=False` and persists zero raw privileged text, subjects, bodies, or recipient addresses.
+- **Local Mode (`--mode local`, default):** Binds strictly to `127.0.0.1:8790`, enforces `Host`, `Origin`, `Sec-Fetch-Site`, and `X-Workbench-Token` (`hmac.compare_digest`), plus a streaming `64 KB` body cap and zero external auth UI.
+- **Hosted Mode (`--mode hosted`):** Binds `0.0.0.0:$PORT`, enforces `X-Forwarded-Proto: https`, strict `Host`/`Origin`/`CSP frame-ancestors` (`https://legal.ramenai.dev` + Microsoft Office Web hosts), HSTS, per-IP and per-user rate limits (`429`), and isolated Clerk RS256 JWKS verification (`Authorization: Bearer <jwt>`) on all `/api/*` routes. Public routes are strictly `GET /health`, static UI, `GET /auth/dialog`, and static add-in assets/manifests.
+- **In-Memory JWTs & Zero-Leak Storage:** Browser and Office Task Pane clients keep JWTs strictly in memory (never written to `localStorage`, `sessionStorage`, or cookies) and authenticate inside Office iframes via `Office.context.ui.displayDialogAsync("/auth/dialog?office=1")` + `messageParent(jwt)`. Server disk state uses `0o700`/`0o600` permissions, `block_store_arguments=False`, per-user `SHA-256(sub)` quota keys, and persists zero raw emails, user IDs, or privileged text.
 
 ## Quick Start (Browser Workbench)
 
@@ -48,9 +54,34 @@ uv run python -m api.server --local
 
 Open `http://127.0.0.1:8790` in a browser.
 
-## Microsoft Word & Outlook Sideloading (HTTPS Localhost)
+## Hosted Deployment on Fly.io (`https://legal.ramenai.dev`)
 
-Both `word-addin/manifest.xml` and `outlook-addin/manifest.xml` point to `https://localhost:8790/` and share the `< 8 KB` AppSource PNG icons in `word-addin/assets/`:
+Production hosting uses `Dockerfile` (multi-stage Node 24 + slim Python 3.12 non-root image) and `fly.toml` with a mounted NVMe volume at `/data` and `/health` readiness checks:
+
+```zsh
+fly apps create ramen-legal
+fly volumes create ramen_legal_data --region iad --size 1
+fly secrets set \
+  RAMEN_API_KEY="<live-ramen-api-key>" \
+  CLERK_JWKS_URL="https://<isolated-clerk-domain>/.well-known/jwks.json" \
+  CLERK_ISSUER="https://<isolated-clerk-domain>" \
+  CLERK_PUBLISHABLE_KEY="pk_live_<isolated-clerk-key>" \
+  CLERK_FRONTEND_API_URL="https://<isolated-clerk-domain>"
+fly certs add legal.ramenai.dev
+fly deploy
+```
+
+Point DNS for `legal.ramenai.dev` (`A` / `AAAA` or `CNAME` from `fly certs show legal.ramenai.dev`) to Fly.io. Optional `COURTLISTENER_API_TOKEN` and `GOVINFO_API_KEY` can also be added via `fly secrets set`.
+
+## Microsoft Word & Outlook Sideloading & AppSource Production Manifests
+
+- **Local Development Sideloading (`https://localhost:8790`):** `word-addin/manifest.xml` and `outlook-addin/manifest.xml` share the `< 8 KB` AppSource PNG icons in `word-addin/assets/`.
+- **AppSource Production Manifests (`https://legal.ramenai.dev`):** `word-addin/manifest.prod.xml` and `outlook-addin/manifest.prod.xml` carry distinct AppSource `<Id>` GUIDs so localhost dev and hosted production add-ins coexist side by side cleanly, with privacy/support wired to `https://ramenai.dev/privacy` and support contact `mailto:contact@ramenai.dev`. Regenerate anytime via:
+  ```zsh
+  uv run python scripts/build_manifests.py
+  ```
+
+### Local HTTPS Sideloading Setup
 
 1. Install trusted local development certificates once:
    ```zsh
@@ -60,8 +91,8 @@ Both `word-addin/manifest.xml` and `outlook-addin/manifest.xml` point to `https:
    ```zsh
    uv run python -m api.server --local --https --host localhost
    ```
-3. **Word on the Web / Desktop:** Sideload `word-addin/manifest.xml` via **Home -> Add-ins -> Upload My Add-in** (or macOS `~/Library/Containers/com.microsoft.Word/Data/Documents/wef/`).
-4. **Outlook on the Web / Desktop:** Sideload `outlook-addin/manifest.xml` via **Settings -> Mail -> Customize actions / Add-ins -> Add custom add-in**.
+3. **Word on the Web / Desktop:** Sideload `word-addin/manifest.xml` (local) or `word-addin/manifest.prod.xml` (hosted) via **Home -> Add-ins -> Upload My Add-in** (or macOS `~/Library/Containers/com.microsoft.Word/Data/Documents/wef/`).
+4. **Outlook on the Web / Desktop:** Sideload `outlook-addin/manifest.xml` (local) or `outlook-addin/manifest.prod.xml` (hosted) via **Settings -> Mail -> Customize actions / Add-ins -> Add custom add-in**.
 
 ### Outlook Requirement-Set Compatibility & Fallback
 
@@ -75,4 +106,8 @@ Both `word-addin/manifest.xml` and `outlook-addin/manifest.xml` point to `https:
 ```zsh
 cd web && npx tsc --noEmit && npm run build && cd ..
 uv run pytest -q
+npx --yes office-addin-manifest validate word-addin/manifest.xml
+npx --yes office-addin-manifest validate word-addin/manifest.prod.xml
+npx --yes office-addin-manifest validate outlook-addin/manifest.xml
+npx --yes office-addin-manifest validate outlook-addin/manifest.prod.xml
 ```

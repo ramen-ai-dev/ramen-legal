@@ -1,6 +1,7 @@
 import type {
   AuditResponse,
   BootPayload,
+  DeploymentMode,
   EmailContextPayload,
   EvaluateResponse,
   GateType,
@@ -21,6 +22,7 @@ export function readBootPayload(): BootPayload {
   if (boot && typeof boot.token === "string") {
     return {
       ...boot,
+      deploymentMode: boot.deploymentMode === "hosted" ? "hosted" : "local",
       sampleDocument: boot.sampleDocument ?? FALLBACK_SAMPLE_DOCUMENT,
       emailScenarios: boot.emailScenarios ?? FALLBACK_EMAIL_SCENARIOS,
       defaultInternalDomains: boot.defaultInternalDomains ?? DEFAULT_INTERNAL_DOMAINS,
@@ -28,6 +30,7 @@ export function readBootPayload(): BootPayload {
   }
   return {
     token: "",
+    deploymentMode: "local",
     mode: "local",
     vertical: "legal",
     version: "0.1.0",
@@ -62,17 +65,38 @@ export interface EvaluatePayload {
   email_context?: EmailContextPayload;
 }
 
-export class VerticalWorkbenchClient {
-  private readonly token: string;
+export interface WorkbenchClientOptions {
+  deploymentMode?: DeploymentMode;
+  localToken?: string;
+  getBearerToken?: () => string | null;
+}
 
-  constructor(token: string) {
-    this.token = token;
+export class VerticalWorkbenchClient {
+  private readonly deploymentMode: DeploymentMode;
+  private readonly localToken: string;
+  private readonly getBearerToken: () => string | null;
+
+  constructor(tokenOrOptions: string | WorkbenchClientOptions) {
+    if (typeof tokenOrOptions === "string") {
+      this.deploymentMode = "local";
+      this.localToken = tokenOrOptions;
+      this.getBearerToken = () => null;
+    } else {
+      this.deploymentMode = tokenOrOptions.deploymentMode ?? "local";
+      this.localToken = tokenOrOptions.localToken ?? "";
+      this.getBearerToken = tokenOrOptions.getBearerToken ?? (() => null);
+    }
   }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const headers = new Headers(init.headers);
-    if (this.token) {
-      headers.set("X-Workbench-Token", this.token);
+    if (this.deploymentMode === "hosted") {
+      const jwt = this.getBearerToken();
+      if (jwt) {
+        headers.set("Authorization", `Bearer ${jwt}`);
+      }
+    } else if (this.localToken) {
+      headers.set("X-Workbench-Token", this.localToken);
     }
     if (init.body && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");

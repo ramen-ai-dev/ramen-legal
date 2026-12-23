@@ -39,7 +39,7 @@ NO_DUPLICATE_CORE_CLASSES = frozenset(
 
 def _tracked_source_files() -> list[Path]:
     files: list[Path] = []
-    for rel in ("api", "web/src", "tests"):
+    for rel in ("api", "web/src", "tests", "scripts"):
         base = REPO_ROOT / rel
         if base.is_dir():
             for path in sorted(base.rglob("*")):
@@ -48,9 +48,14 @@ def _tracked_source_files() -> list[Path]:
     for top in (
         "README.md",
         "pyproject.toml",
+        "Dockerfile",
+        "fly.toml",
+        ".github/workflows/ci.yml",
         "web/index.html",
         "word-addin/manifest.xml",
+        "word-addin/manifest.prod.xml",
         "outlook-addin/manifest.xml",
+        "outlook-addin/manifest.prod.xml",
         "outlook-addin/launchevent.html",
         "outlook-addin/launchevent.js",
     ):

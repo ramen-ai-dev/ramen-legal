@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, VerticalWorkbenchClient, readBootPayload } from "./lib/apiClient";
+import { signInWithHostedDialog } from "./lib/hostedAuth";
 import {
   detectHost,
   jumpToWordParagraph,
@@ -49,7 +50,21 @@ function initialSurfaceForHost(host: "word" | "outlook" | "browser"): ReviewSurf
 
 export function App() {
   const boot = useMemo(() => readBootPayload(), []);
-  const client = useMemo(() => new VerticalWorkbenchClient(boot.token), [boot.token]);
+  const isHostedMode = boot.deploymentMode === "hosted";
+  const [hostedJwt, setHostedJwt] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState<boolean>(false);
+  const hostedJwtRef = useRef<string | null>(null);
+  hostedJwtRef.current = hostedJwt;
+
+  const client = useMemo(
+    () =>
+      new VerticalWorkbenchClient({
+        deploymentMode: isHostedMode ? "hosted" : "local",
+        localToken: boot.token,
+        getBearerToken: () => hostedJwtRef.current,
+      }),
+    [isHostedMode, boot.token],
+  );
   const host = useMemo(() => detectHost(), []);
   const sampleDocument = boot.sampleDocument ?? FALLBACK_SAMPLE_DOCUMENT;
   const emailScenarios = boot.emailScenarios ?? FALLBACK_EMAIL_SCENARIOS;
@@ -101,7 +116,26 @@ export function App() {
   const [hostStatus, setHostStatus] = useState<string | null>(null);
   const [emailHostStatus, setEmailHostStatus] = useState<string | null>(null);
 
+  const handleAuthFailure = useCallback(
+    (err: unknown): boolean => {
+      if (isHostedMode && err instanceof ApiError && err.status === 401) {
+        hostedJwtRef.current = null;
+        setHostedJwt(null);
+        setAudit(null);
+        setShadow(null);
+        setUsage(null);
+        setErrorMessage("Your session expired or requires sign-in. Please sign in to continue.");
+        return true;
+      }
+      return false;
+    },
+    [isHostedMode],
+  );
+
   const refreshComplianceRecord = useCallback(async () => {
+    if (isHostedMode && !hostedJwtRef.current) {
+      return;
+    }
     try {
       const [auditRes, shadowRes, usageRes] = await Promise.all([
         client.audit(),
@@ -112,15 +146,46 @@ export function App() {
       setShadow(shadowRes);
       setUsage(usageRes);
     } catch (err) {
+      if (handleAuthFailure(err)) {
+        return;
+      }
       if (err instanceof ApiError) {
         setErrorMessage(err.message);
       }
     }
-  }, [client]);
+  }, [client, isHostedMode, handleAuthFailure]);
 
   useEffect(() => {
-    void refreshComplianceRecord();
-  }, [refreshComplianceRecord]);
+    if (!isHostedMode || hostedJwt) {
+      void refreshComplianceRecord();
+    }
+  }, [isHostedMode, hostedJwt, refreshComplianceRecord]);
+
+  const handleHostedSignIn = async () => {
+    setAuthBusy(true);
+    setErrorMessage(null);
+    try {
+      const jwt = await signInWithHostedDialog();
+      hostedJwtRef.current = jwt;
+      setHostedJwt(jwt);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Sign-in did not complete.");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleHostedSignOut = () => {
+    hostedJwtRef.current = null;
+    setHostedJwt(null);
+    setPrecheck(null);
+    setEmailPrecheck(null);
+    setEvaluation(null);
+    setAudit(null);
+    setShadow(null);
+    setUsage(null);
+    setErrorMessage(null);
+  };
 
   const buildEmailContext = (): EmailContextPayload => ({
     to: splitListInput(emailTo),
@@ -159,7 +224,9 @@ export function App() {
       const res = await client.precheck(text, verifyCitationsOnline);
       setPrecheck(res);
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Quick scan failed.");
+      if (!handleAuthFailure(err)) {
+        setErrorMessage(err instanceof Error ? err.message : "Quick scan failed.");
+      }
     } finally {
       setBusy(false);
     }
@@ -184,6 +251,9 @@ export function App() {
       setActiveView("findings");
       await refreshComplianceRecord();
     } catch (err) {
+      if (handleAuthFailure(err)) {
+        return;
+      }
       if (err instanceof ApiError && err.status === 429) {
         setErrorMessage(
           "Monthly allowance reached (20 / 20 checks). Contact sales or upgrade for unlimited reviews.",
@@ -217,6 +287,9 @@ export function App() {
       setActiveView("findings");
       await refreshComplianceRecord();
     } catch (err) {
+      if (handleAuthFailure(err)) {
+        return;
+      }
       if (err instanceof ApiError && err.status === 429) {
         setErrorMessage(
           "Monthly allowance reached (20 / 20 checks). Contact sales or upgrade for unlimited reviews.",
@@ -309,7 +382,9 @@ export function App() {
       const res = await client.precheck(body, false, [], ctx);
       setEmailPrecheck(res);
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Email quick scan failed.");
+      if (!handleAuthFailure(err)) {
+        setErrorMessage(err instanceof Error ? err.message : "Email quick scan failed.");
+      }
     } finally {
       setBusy(false);
     }
@@ -364,6 +439,9 @@ export function App() {
       setActiveView("findings");
       await refreshComplianceRecord();
     } catch (err) {
+      if (handleAuthFailure(err)) {
+        return;
+      }
       if (err instanceof ApiError && err.status === 429) {
         setErrorMessage(
           "Monthly allowance reached (20 / 20 checks). Contact sales or upgrade for unlimited reviews.",
@@ -397,6 +475,9 @@ export function App() {
       setActiveView("findings");
       await refreshComplianceRecord();
     } catch (err) {
+      if (handleAuthFailure(err)) {
+        return;
+      }
       if (err instanceof ApiError && err.status === 429) {
         setErrorMessage(
           "Monthly allowance reached (20 / 20 checks). Contact sales or upgrade for unlimited reviews.",
@@ -438,187 +519,234 @@ export function App() {
           <span className="chip chip-accent" data-testid="host-badge">
             {hostChipLabel}
           </span>
+          {isHostedMode && hostedJwt && (
+            <button
+              type="button"
+              className="btn btn-compact"
+              data-testid="btn-hosted-signout"
+              onClick={handleHostedSignOut}
+            >
+              Sign Out
+            </button>
+          )}
         </div>
       </header>
 
       <NonAdvisoryBanner notice={boot.nonAdvisoryNotice} />
 
-      <div className="toolbar-row">
-        <nav className="view-tabs" aria-label="Review sections">
-          <button
-            type="button"
-            data-testid="tab-review"
-            className={`tab-btn${activeView === "review" ? " active" : ""}`}
-            onClick={() => setActiveView("review")}
-          >
-            Document Review
-          </button>
-          <button
-            type="button"
-            data-testid="tab-findings"
-            className={`tab-btn${activeView === "findings" ? " active" : ""}`}
-            onClick={() => setActiveView("findings")}
-          >
-            Review Findings
-          </button>
-          <button
-            type="button"
-            data-testid="tab-record"
-            className={`tab-btn${activeView === "record" ? " active" : ""}`}
-            onClick={() => {
-              setActiveView("record");
-              void refreshComplianceRecord();
-            }}
-          >
-            Compliance Record
-          </button>
-        </nav>
-
-        <UsageMeter usage={usage} />
-      </div>
-
-      {errorMessage && (
-        <div className="alert-error" role="alert" data-testid="error-banner">
-          {errorMessage}
-        </div>
-      )}
-
-      <main className="main-content">
-        {activeView === "review" && (
-          <>
-            <div className="surface-bar" role="tablist" aria-label="Review channel">
+      {isHostedMode && !hostedJwt ? (
+        <main className="main-content">
+          {errorMessage && (
+            <div className="alert-error" role="alert" data-testid="error-banner">
+              {errorMessage}
+            </div>
+          )}
+          <section className="panel hosted-signin-card" data-testid="hosted-signin-card">
+            <div className="panel-header">
+              <h2 className="panel-title">Sign in to ramen legal</h2>
+              <span className="panel-meta">20 monthly reviews included</span>
+            </div>
+            <p className="signin-copy">
+              Sign in with your ramen legal account to screen citations, confidentiality risks,
+              cross-clause definitions, and client authority before filing or sending.
+            </p>
+            <p className="signin-meta">
+              Your sign-in session stays strictly in memory (never written to browser storage or
+              cookies) and zero raw privileged documents or emails are stored on our servers.
+            </p>
+            <div className="action-bar">
               <button
                 type="button"
-                role="tab"
-                aria-selected={reviewSurface === "document"}
-                data-testid="surface-document"
-                className={`surface-btn${reviewSurface === "document" ? " active" : ""}`}
-                onClick={() => setReviewSurface("document")}
+                className="btn btn-primary"
+                data-testid="btn-hosted-signin"
+                disabled={authBusy}
+                onClick={() => void handleHostedSignIn()}
               >
-                Document &amp; Brief Review
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={reviewSurface === "email"}
-                data-testid="surface-email"
-                className={`surface-btn${reviewSurface === "email" ? " active" : ""}`}
-                onClick={() => setReviewSurface("email")}
-              >
-                Email Pre-Send (Outlook)
+                {authBusy ? "Waiting for sign-in..." : "Sign In"}
               </button>
             </div>
+          </section>
+        </main>
+      ) : (
+        <>
+          <div className="toolbar-row">
+            <nav className="view-tabs" aria-label="Review sections">
+              <button
+                type="button"
+                data-testid="tab-review"
+                className={`tab-btn${activeView === "review" ? " active" : ""}`}
+                onClick={() => setActiveView("review")}
+              >
+                Document Review
+              </button>
+              <button
+                type="button"
+                data-testid="tab-findings"
+                className={`tab-btn${activeView === "findings" ? " active" : ""}`}
+                onClick={() => setActiveView("findings")}
+              >
+                Review Findings
+              </button>
+              <button
+                type="button"
+                data-testid="tab-record"
+                className={`tab-btn${activeView === "record" ? " active" : ""}`}
+                onClick={() => {
+                  setActiveView("record");
+                  void refreshComplianceRecord();
+                }}
+              >
+                Compliance Record
+              </button>
+            </nav>
 
-            {reviewSurface === "document" ? (
-              <WorkflowPrecheckView
+            <UsageMeter usage={usage} />
+          </div>
+
+          {errorMessage && (
+            <div className="alert-error" role="alert" data-testid="error-banner">
+              {errorMessage}
+            </div>
+          )}
+
+          <main className="main-content">
+            {activeView === "review" && (
+              <>
+                <div className="surface-bar" role="tablist" aria-label="Review channel">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={reviewSurface === "document"}
+                    data-testid="surface-document"
+                    className={`surface-btn${reviewSurface === "document" ? " active" : ""}`}
+                    onClick={() => setReviewSurface("document")}
+                  >
+                    Document &amp; Brief Review
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={reviewSurface === "email"}
+                    data-testid="surface-email"
+                    className={`surface-btn${reviewSurface === "email" ? " active" : ""}`}
+                    onClick={() => setReviewSurface("email")}
+                  >
+                    Email Pre-Send (Outlook)
+                  </button>
+                </div>
+
+                {reviewSurface === "document" ? (
+                  <WorkflowPrecheckView
+                    host={host}
+                    scenarios={boot.scenarios}
+                    sampleDocument={sampleDocument}
+                    selectedScenarioId={selectedScenarioId}
+                    gate={gate}
+                    documentText={documentText}
+                    editorMode={editorMode}
+                    highlightedParagraphs={highlightedParagraphs}
+                    showSuggestedFixes={showSuggestedFixes}
+                    hasCounselApproval={hasCounselApproval}
+                    hasClientApproval={hasClientApproval}
+                    verifyCitationsOnline={verifyCitationsOnline}
+                    precheck={precheck}
+                    busy={busy}
+                    hostStatus={hostStatus}
+                    onChangeEditorMode={setEditorMode}
+                    onLoadSampleDocument={handleLoadSampleDocument}
+                    onSelectScenario={handleSelectScenario}
+                    onRunScenario={(s) => void handleRunScenario(s)}
+                    onChangeGate={(g) => {
+                      setGate(g);
+                      setSelectedScenarioId(null);
+                    }}
+                    onChangeDocumentText={(v) => {
+                      setDocumentText(v);
+                      setSelectedScenarioId(null);
+                      setHighlightedParagraphs([]);
+                    }}
+                    onToggleSuggestedFixes={setShowSuggestedFixes}
+                    onToggleCounselApproval={setHasCounselApproval}
+                    onToggleClientApproval={setHasClientApproval}
+                    onToggleVerifyCitations={setVerifyCitationsOnline}
+                    onReadHost={(scope) => void handleReadHost(scope)}
+                    onQuickScan={() => void handleQuickScan()}
+                    onRunFullCheck={() => void handleRunFullCheck()}
+                    onJumpToParagraph={(idx, paired, note) =>
+                      void handleJumpToParagraph(idx, paired, note)
+                    }
+                  />
+                ) : (
+                  <EmailPreSendView
+                    host={host}
+                    emailScenarios={emailScenarios}
+                    selectedEmailScenarioId={selectedEmailScenarioId}
+                    toInput={emailTo}
+                    ccInput={emailCc}
+                    subjectInput={emailSubject}
+                    attachmentsInput={emailAttachments}
+                    internalDomainsInput={internalDomainsInput}
+                    bodyInput={emailBody}
+                    showSuggestedFixes={showSuggestedFixes}
+                    hasCounselApproval={hasCounselApproval}
+                    hasClientApproval={hasClientApproval}
+                    precheck={emailPrecheck}
+                    busy={busy}
+                    hostStatus={emailHostStatus}
+                    onChangeTo={(v) => {
+                      setEmailTo(v);
+                      setSelectedEmailScenarioId(null);
+                    }}
+                    onChangeCc={(v) => {
+                      setEmailCc(v);
+                      setSelectedEmailScenarioId(null);
+                    }}
+                    onChangeSubject={(v) => {
+                      setEmailSubject(v);
+                      setSelectedEmailScenarioId(null);
+                    }}
+                    onChangeAttachments={(v) => {
+                      setEmailAttachments(v);
+                      setSelectedEmailScenarioId(null);
+                    }}
+                    onChangeInternalDomains={setInternalDomainsInput}
+                    onChangeBody={(v) => {
+                      setEmailBody(v);
+                      setSelectedEmailScenarioId(null);
+                    }}
+                    onToggleSuggestedFixes={setShowSuggestedFixes}
+                    onToggleCounselApproval={setHasCounselApproval}
+                    onToggleClientApproval={setHasClientApproval}
+                    onReadOutlookDraft={() => void handleReadOutlookDraft()}
+                    onQuickScanEmail={() => void handleQuickScanEmail()}
+                    onRunFullEmailCheck={() => void handleRunFullEmailCheck()}
+                    onLoadEmailScenario={handleLoadEmailScenario}
+                    onRunEmailScenario={(s) => void handleRunEmailScenario(s)}
+                  />
+                )}
+              </>
+            )}
+
+            {activeView === "findings" && (
+              <GovernanceTraceView
                 host={host}
-                scenarios={boot.scenarios}
-                sampleDocument={sampleDocument}
-                selectedScenarioId={selectedScenarioId}
-                gate={gate}
-                documentText={documentText}
-                editorMode={editorMode}
-                highlightedParagraphs={highlightedParagraphs}
-                showSuggestedFixes={showSuggestedFixes}
-                hasCounselApproval={hasCounselApproval}
-                hasClientApproval={hasClientApproval}
-                verifyCitationsOnline={verifyCitationsOnline}
-                precheck={precheck}
-                busy={busy}
-                hostStatus={hostStatus}
-                onChangeEditorMode={setEditorMode}
-                onLoadSampleDocument={handleLoadSampleDocument}
-                onSelectScenario={handleSelectScenario}
-                onRunScenario={(s) => void handleRunScenario(s)}
-                onChangeGate={(g) => {
-                  setGate(g);
-                  setSelectedScenarioId(null);
-                }}
-                onChangeDocumentText={(v) => {
-                  setDocumentText(v);
-                  setSelectedScenarioId(null);
-                  setHighlightedParagraphs([]);
-                }}
-                onToggleSuggestedFixes={setShowSuggestedFixes}
-                onToggleCounselApproval={setHasCounselApproval}
-                onToggleClientApproval={setHasClientApproval}
-                onToggleVerifyCitations={setVerifyCitationsOnline}
-                onReadHost={(scope) => void handleReadHost(scope)}
-                onQuickScan={() => void handleQuickScan()}
-                onRunFullCheck={() => void handleRunFullCheck()}
-                onJumpToParagraph={(idx, paired, note) =>
-                  void handleJumpToParagraph(idx, paired, note)
-                }
-              />
-            ) : (
-              <EmailPreSendView
-                host={host}
-                emailScenarios={emailScenarios}
-                selectedEmailScenarioId={selectedEmailScenarioId}
-                toInput={emailTo}
-                ccInput={emailCc}
-                subjectInput={emailSubject}
-                attachmentsInput={emailAttachments}
-                internalDomainsInput={internalDomainsInput}
-                bodyInput={emailBody}
-                showSuggestedFixes={showSuggestedFixes}
-                hasCounselApproval={hasCounselApproval}
-                hasClientApproval={hasClientApproval}
-                precheck={emailPrecheck}
-                busy={busy}
-                hostStatus={emailHostStatus}
-                onChangeTo={(v) => {
-                  setEmailTo(v);
-                  setSelectedEmailScenarioId(null);
-                }}
-                onChangeCc={(v) => {
-                  setEmailCc(v);
-                  setSelectedEmailScenarioId(null);
-                }}
-                onChangeSubject={(v) => {
-                  setEmailSubject(v);
-                  setSelectedEmailScenarioId(null);
-                }}
-                onChangeAttachments={(v) => {
-                  setEmailAttachments(v);
-                  setSelectedEmailScenarioId(null);
-                }}
-                onChangeInternalDomains={setInternalDomainsInput}
-                onChangeBody={(v) => {
-                  setEmailBody(v);
-                  setSelectedEmailScenarioId(null);
-                }}
-                onToggleSuggestedFixes={setShowSuggestedFixes}
-                onToggleCounselApproval={setHasCounselApproval}
-                onToggleClientApproval={setHasClientApproval}
-                onReadOutlookDraft={() => void handleReadOutlookDraft()}
-                onQuickScanEmail={() => void handleQuickScanEmail()}
-                onRunFullEmailCheck={() => void handleRunFullEmailCheck()}
-                onLoadEmailScenario={handleLoadEmailScenario}
-                onRunEmailScenario={(s) => void handleRunEmailScenario(s)}
+                evaluation={evaluation}
+                onJumpToReview={() => setActiveView("review")}
+                onJumpToParagraph={(idx, paired, note) => void handleJumpToParagraph(idx, paired, note)}
               />
             )}
-          </>
-        )}
 
-        {activeView === "findings" && (
-          <GovernanceTraceView
-            host={host}
-            evaluation={evaluation}
-            onJumpToReview={() => setActiveView("review")}
-            onJumpToParagraph={(idx, paired, note) => void handleJumpToParagraph(idx, paired, note)}
-          />
-        )}
-
-        {activeView === "record" && (
-          <AuditShadowView
-            audit={audit}
-            shadow={shadow}
-            loading={busy}
-            onRefresh={() => void refreshComplianceRecord()}
-          />
-        )}
-      </main>
+            {activeView === "record" && (
+              <AuditShadowView
+                audit={audit}
+                shadow={shadow}
+                loading={busy}
+                onRefresh={() => void refreshComplianceRecord()}
+              />
+            )}
+          </main>
+        </>
+      )}
     </div>
   );
 }
