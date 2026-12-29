@@ -169,6 +169,8 @@ async function main() {
         ...process.env,
         CLERK_JWKS_URL: `http://127.0.0.1:${jwksPort}/.well-known/jwks.json`,
         CLERK_ISSUER: TEST_ISSUER,
+        CLERK_PUBLISHABLE_KEY: "pk_test_local_hosted_smoke",
+        CLERK_FRONTEND_API_URL: "https://clerk.legal.example",
       },
       stdio: ["ignore", "pipe", "pipe"],
     },
@@ -496,6 +498,140 @@ async function main() {
       );
     }
 
+    await paneCtx.close();
+
+    // 2c. Verify Microsoft OAuth redirect auto-resume (zero second click!) + fresh per-request token
+    //     + automatic 1-time 401 refresh retry (skipCache=true) on Quick Scan.
+    const oauthCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    // Simulate Clerk Production's first-party __client_uat session indicator cookie set during Microsoft OAuth.
+    await oauthCtx.addCookies([
+      {
+        name: "__client_uat",
+        value: String(Math.floor(Date.now() / 1000)),
+        url: baseUrl,
+      },
+    ]);
+    const oauthPage = await oauthCtx.newPage();
+    const oauthConsoleErrors = [];
+    const oauthPageErrors = [];
+    const precheckStatuses = [];
+    oauthPage.on("console", (msg) => {
+      if (msg.type() === "error") oauthConsoleErrors.push(msg.text());
+    });
+    oauthPage.on("pageerror", (err) => oauthPageErrors.push(String(err)));
+    oauthPage.on("response", (resp) => {
+      if (new URL(resp.request().url()).pathname === "/api/precheck") {
+        precheckStatuses.push(resp.status());
+      }
+    });
+
+    const userDOAuthInitialJwt = signJwt({ sub: "user_oauth_resume_d" });
+    const userDOAuthExpiredJwt = signJwt({ sub: "user_oauth_resume_d", expOffsetSec: -120 });
+    const userDOAuthRefreshedJwt = signJwt({ sub: "user_oauth_resume_d", expOffsetSec: 600 });
+
+    await oauthPage.route("https://clerk.legal.example/npm/@clerk/ui@1/dist/ui.browser.js", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/javascript",
+        body: "window.__internal_ClerkUICtor = class MockClerkUI { static version = '1.48.0'; };",
+      });
+    });
+    await oauthPage.route("https://clerk.legal.example/npm/@clerk/clerk-js@6/dist/clerk.browser.js", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/javascript",
+        body: `
+          (function () {
+            var initialJwt = ${JSON.stringify(userDOAuthInitialJwt)};
+            var expiredJwt = ${JSON.stringify(userDOAuthExpiredJwt)};
+            var refreshedJwt = ${JSON.stringify(userDOAuthRefreshedJwt)};
+            window.__clerkGetTokenCalls = [];
+            window.__forceNextTokenExpired = false;
+            window.Clerk = {
+              loaded: false,
+              version: "6.50.6",
+              session: null,
+              load: function (opts) {
+                window.__clerkLoadedWithUi = Boolean(opts && opts.ui && opts.ui.ClerkUI);
+                this.loaded = true;
+                this.session = {
+                  getToken: function (tokenOpts) {
+                    var skipCache = Boolean(tokenOpts && tokenOpts.skipCache);
+                    window.__clerkGetTokenCalls.push({ skipCache: skipCache });
+                    if (skipCache) {
+                      window.__forceNextTokenExpired = false;
+                      return Promise.resolve(refreshedJwt);
+                    }
+                    if (window.__forceNextTokenExpired) {
+                      return Promise.resolve(expiredJwt);
+                    }
+                    return Promise.resolve(initialJwt);
+                  },
+                };
+                return Promise.resolve();
+              },
+              addListener: function () { return function () {}; },
+              openSignIn: function () { throw new Error("openSignIn must not be called on OAuth auto-resume"); },
+              signOut: function () {
+                this.session = null;
+                return Promise.resolve();
+              },
+            };
+          })();
+        `,
+      });
+    });
+
+    // Clean URL with zero query params: must auto-resume directly into workbench without clicking Sign In!
+    await oauthPage.goto(`${baseUrl}/`, { waitUntil: "networkidle" });
+    await oauthPage.waitForSelector('[data-testid="view-review"]', { timeout: 10000 });
+
+    // Force Clerk's cached token to be expired (>60s) on the next Quick Scan, proving 401 -> skipCache refresh -> 200!
+    await oauthPage.evaluate(() => {
+      window.__forceNextTokenExpired = true;
+    });
+    await oauthPage.click('[data-testid="btn-quick-scan"]');
+    await oauthPage.waitForSelector('[data-testid="quick-scan-panel"]', { timeout: 10000 });
+
+    const oauthCheck = await oauthPage.evaluate(() => ({
+      loadedWithUi: Boolean(window.__clerkLoadedWithUi),
+      getTokenCalls: window.__clerkGetTokenCalls || [],
+      localStorageLen: window.localStorage.length,
+      sessionStorageLen: window.sessionStorage.length,
+    }));
+
+    if (!oauthCheck.loadedWithUi) {
+      throw new Error("Expected Clerk Core 3 load() to receive { ui: { ClerkUI } }");
+    }
+    if (!oauthCheck.getTokenCalls.some((c) => c.skipCache === true)) {
+      throw new Error(`Expected 401 retry to call getToken({ skipCache: true }), saw ${JSON.stringify(oauthCheck.getTokenCalls)}`);
+    }
+    if (precheckStatuses.length !== 2 || precheckStatuses[0] !== 401 || precheckStatuses[1] !== 200) {
+      throw new Error(`Expected /api/precheck [401, 200] refresh retry sequence, got ${JSON.stringify(precheckStatuses)}`);
+    }
+    if (oauthCheck.localStorageLen !== 0 || oauthCheck.sessionStorageLen !== 0) {
+      throw new Error(`Unexpected browser storage write during OAuth resume: ${JSON.stringify(oauthCheck)}`);
+    }
+
+    // Sign out must return to sign-in card and NOT bounce back in even before cookie clears.
+    await oauthPage.click('[data-testid="btn-hosted-signout"]');
+    await oauthPage.waitForSelector('[data-testid="hosted-signin-card"]', { timeout: 5000 });
+    await oauthPage.waitForTimeout(200);
+    const stillSignedOut = await oauthPage.locator('[data-testid="hosted-signin-card"]').isVisible();
+    if (!stillSignedOut) {
+      throw new Error("Expected hosted-signin-card to stay visible after Sign Out");
+    }
+
+    // Allow strictly the single expected 401 network log from our intentional expired-token retry test;
+    // zero uncaught page errors or unexpected console errors!
+    const unexpectedConsoleErrors = oauthConsoleErrors.filter((m) => !m.includes("401"));
+    if (unexpectedConsoleErrors.length > 0 || oauthPageErrors.length > 0) {
+      throw new Error(
+        `OAuth resume errors: console=${JSON.stringify(unexpectedConsoleErrors)} page=${JSON.stringify(oauthPageErrors)}`,
+      );
+    }
+    await oauthCtx.close();
+
     console.log(
       JSON.stringify(
         {
@@ -512,6 +648,9 @@ async function main() {
           dialog_message_parent_ok: true,
           pane_320_overflow_px: paneCheck.overflow,
           pane_authenticated_calls: observedHeaders.length,
+          oauth_auto_resume_ok: true,
+          precheck_401_refresh_retry_statuses: precheckStatuses,
+          signout_stays_signed_out: true,
           browser_storage_writes: 0,
           console_errors: 0,
           page_errors: 0,
@@ -520,7 +659,6 @@ async function main() {
         2,
       ),
     );
-    await paneCtx.close();
   } catch (err) {
     console.error("Hosted E2E failed. Server logs:\n", serverLogs);
     throw err;

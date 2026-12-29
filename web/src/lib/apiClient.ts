@@ -68,13 +68,15 @@ export interface EvaluatePayload {
 export interface WorkbenchClientOptions {
   deploymentMode?: DeploymentMode;
   localToken?: string;
-  getBearerToken?: () => string | null;
+  getBearerToken?: (options?: { skipCache?: boolean }) => string | null | Promise<string | null>;
 }
 
 export class VerticalWorkbenchClient {
   private readonly deploymentMode: DeploymentMode;
   private readonly localToken: string;
-  private readonly getBearerToken: () => string | null;
+  private readonly getBearerToken: (options?: {
+    skipCache?: boolean;
+  }) => string | null | Promise<string | null>;
 
   constructor(tokenOrOptions: string | WorkbenchClientOptions) {
     if (typeof tokenOrOptions === "string") {
@@ -88,12 +90,15 @@ export class VerticalWorkbenchClient {
     }
   }
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async executeFetch(
+    path: string,
+    init: RequestInit,
+    bearerToken: string | null,
+  ): Promise<Response> {
     const headers = new Headers(init.headers);
     if (this.deploymentMode === "hosted") {
-      const jwt = this.getBearerToken();
-      if (jwt) {
-        headers.set("Authorization", `Bearer ${jwt}`);
+      if (bearerToken) {
+        headers.set("Authorization", `Bearer ${bearerToken}`);
       }
     } else if (this.localToken) {
       headers.set("X-Workbench-Token", this.localToken);
@@ -101,11 +106,30 @@ export class VerticalWorkbenchClient {
     if (init.body && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
-    const response = await fetch(path, {
+    return fetch(path, {
       ...init,
       headers,
       credentials: "same-origin",
     });
+  }
+
+  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const initialJwt =
+      this.deploymentMode === "hosted"
+        ? await Promise.resolve(this.getBearerToken({ skipCache: false }))
+        : null;
+
+    let response = await this.executeFetch(path, init, initialJwt);
+
+    // In hosted mode, if Clerk's short-lived 60s JWT expired mid-flight, refresh once via
+    // skipCache=true and retry before surfacing 401.
+    if (this.deploymentMode === "hosted" && response.status === 401) {
+      const refreshedJwt = await Promise.resolve(this.getBearerToken({ skipCache: true }));
+      if (refreshedJwt && refreshedJwt.trim()) {
+        response = await this.executeFetch(path, init, refreshedJwt.trim());
+      }
+    }
+
     const text = await response.text();
     let parsed: unknown = null;
     try {

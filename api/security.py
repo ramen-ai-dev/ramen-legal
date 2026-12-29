@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import secrets
 from collections.abc import Iterable, Mapping
@@ -16,6 +17,8 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from api.auth import AuthError, ClerkJwksVerifier, SlidingWindowRateLimiter
+
+_AUTH_LOGGER = logging.getLogger("ramen_legal.auth")
 
 TOKEN_HEADER = "x-workbench-token"
 DEFAULT_HOST = "127.0.0.1"
@@ -403,6 +406,12 @@ class WorkbenchSecurityMiddleware:
                 try:
                     identity = self.jwt_verifier.verify_bearer_header(headers.get("authorization"))
                 except AuthError as exc:
+                    _AUTH_LOGGER.warning(
+                        "hosted_auth_rejected method=%s path=%s reason=%s",
+                        method,
+                        path,
+                        exc.reason_code,
+                    )
                     await self._reject(
                         send,
                         401,

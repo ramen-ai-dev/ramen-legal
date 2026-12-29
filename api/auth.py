@@ -24,8 +24,15 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 
+DEFAULT_CLOCK_SKEW_LEEWAY_SECONDS = 30.0
+
+
 class AuthError(Exception):
     """Raised when Bearer JWT authentication fails (always mapped to HTTP 401)."""
+
+    def __init__(self, detail: str, *, reason_code: str = "unauthorized") -> None:
+        super().__init__(detail)
+        self.reason_code = reason_code
 
 
 @dataclass(frozen=True)
@@ -43,21 +50,21 @@ def sha256_user_digest(subject: str) -> str:
 
 def _b64url_decode(segment: str) -> bytes:
     if not segment or not isinstance(segment, str):
-        raise AuthError("Malformed JWT segment.")
+        raise AuthError("Malformed JWT segment.", reason_code="malformed_jwt")
     pad = "=" * (-len(segment) % 4)
     try:
         return base64.urlsafe_b64decode(segment + pad)
     except Exception as exc:  # noqa: BLE001
-        raise AuthError("Invalid base64url encoding in JWT.") from exc
+        raise AuthError("Invalid base64url encoding in JWT.", reason_code="malformed_jwt") from exc
 
 
 def _jwk_to_rsa_public_key(jwk: dict[str, Any]) -> rsa.RSAPublicKey:
     if jwk.get("kty") != "RSA":
-        raise AuthError("Unsupported JWK key type.")
+        raise AuthError("Unsupported JWK key type.", reason_code="invalid_jwk")
     n_b64 = jwk.get("n")
     e_b64 = jwk.get("e")
     if not isinstance(n_b64, str) or not isinstance(e_b64, str):
-        raise AuthError("Incomplete RSA JWK parameters.")
+        raise AuthError("Incomplete RSA JWK parameters.", reason_code="invalid_jwk")
     n_int = int.from_bytes(_b64url_decode(n_b64), "big")
     e_int = int.from_bytes(_b64url_decode(e_b64), "big")
     return rsa.RSAPublicNumbers(e_int, n_int).public_key()
@@ -77,7 +84,7 @@ class ClerkJwksVerifier:
         issuer: str,
         audience: str | None = None,
         cache_ttl_seconds: float = 300.0,
-        leeway_seconds: float = 5.0,
+        leeway_seconds: float = DEFAULT_CLOCK_SKEW_LEEWAY_SECONDS,
         timeout_seconds: float = 5.0,
         clock: Callable[[], float] | None = None,
         transport: httpx.BaseTransport | None = None,
@@ -130,18 +137,24 @@ class ClerkJwksVerifier:
             ) as client:
                 resp = client.get(self._jwks_url, headers={"Accept": "application/json"})
         except httpx.HTTPError as exc:
-            raise AuthError("Unable to reach identity provider JWKS endpoint.") from exc
+            raise AuthError(
+                "Unable to reach identity provider JWKS endpoint.",
+                reason_code="jwks_unreachable",
+            ) from exc
 
         if resp.status_code != 200:
-            raise AuthError("Identity provider JWKS endpoint returned non-200 status.")
+            raise AuthError(
+                "Identity provider JWKS endpoint returned non-200 status.",
+                reason_code="jwks_http_error",
+            )
         try:
             data = resp.json()
         except ValueError as exc:
-            raise AuthError("JWKS response was not valid JSON.") from exc
+            raise AuthError("JWKS response was not valid JSON.", reason_code="jwks_invalid_json") from exc
 
         raw_keys = data.get("keys") if isinstance(data, dict) else None
         if not isinstance(raw_keys, list) or not raw_keys:
-            raise AuthError("JWKS response contained no signing keys.")
+            raise AuthError("JWKS response contained no signing keys.", reason_code="jwks_empty")
 
         parsed: dict[str, rsa.RSAPublicKey] = {}
         for item in raw_keys:
@@ -154,7 +167,7 @@ class ClerkJwksVerifier:
                 except AuthError:
                     continue
         if not parsed:
-            raise AuthError("No usable RSA signing keys found in JWKS.")
+            raise AuthError("No usable RSA signing keys found in JWKS.", reason_code="jwks_no_rsa_keys")
         with self._lock:
             self._keys = parsed
             self._fetched_at = self._clock()
@@ -168,40 +181,52 @@ class ClerkJwksVerifier:
         keys = self._refresh_jwks()
         key = keys.get(kid)
         if key is None:
-            raise AuthError("Signing key identifier is not recognized.")
+            raise AuthError("Signing key identifier is not recognized.", reason_code="unknown_kid")
         return key
 
     def verify_bearer_header(self, authorization: str | None) -> VerifiedIdentity:
         """Verify an HTTP Authorization: Bearer <jwt> header and return digest-only identity."""
         if not authorization or not isinstance(authorization, str):
-            raise AuthError("Missing Authorization header.")
+            raise AuthError("Missing Authorization header.", reason_code="missing_authorization")
         parts = authorization.strip().split(" ", 1)
         if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
-            raise AuthError("Authorization header must use Bearer scheme.")
+            raise AuthError(
+                "Authorization header must use Bearer scheme.",
+                reason_code="invalid_auth_scheme",
+            )
         return self.verify_token(parts[1].strip())
 
     def verify_token(self, token: str) -> VerifiedIdentity:
         """Verify an RS256 JWT against JWKS, issuer, optional audience, and expiry."""
         segments = token.split(".")
         if len(segments) != 3:
-            raise AuthError("Malformed JWT structure.")
+            raise AuthError("Malformed JWT structure.", reason_code="malformed_jwt")
         header_b64, payload_b64, sig_b64 = segments
 
         try:
             header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
             claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
-            raise AuthError("JWT header or payload is not valid JSON.") from exc
+            raise AuthError(
+                "JWT header or payload is not valid JSON.",
+                reason_code="malformed_jwt_json",
+            ) from exc
 
         if not isinstance(header, dict) or not isinstance(claims, dict):
-            raise AuthError("JWT header and payload must be JSON objects.")
+            raise AuthError(
+                "JWT header and payload must be JSON objects.",
+                reason_code="malformed_jwt_json",
+            )
 
         if header.get("alg") != "RS256":
-            raise AuthError("Unsupported JWT algorithm; RS256 is required.")
+            raise AuthError(
+                "Unsupported JWT algorithm; RS256 is required.",
+                reason_code="unsupported_alg",
+            )
 
         kid = header.get("kid")
         if not isinstance(kid, str) or not kid.strip():
-            raise AuthError("JWT header is missing kid.")
+            raise AuthError("JWT header is missing kid.", reason_code="missing_kid")
 
         public_key = self._resolve_key(kid.strip())
         signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
@@ -210,26 +235,36 @@ class ClerkJwksVerifier:
         try:
             public_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
         except InvalidSignature as exc:
-            raise AuthError("JWT signature verification failed.") from exc
+            raise AuthError("JWT signature verification failed.", reason_code="invalid_signature") from exc
 
         now = self._clock()
 
         exp = claims.get("exp")
         if isinstance(exp, bool) or not isinstance(exp, (int, float)):
-            raise AuthError("JWT is missing numeric exp claim.")
+            raise AuthError("JWT is missing numeric exp claim.", reason_code="missing_exp")
         if now >= float(exp) + self._leeway:
-            raise AuthError("JWT has expired.")
+            raise AuthError("JWT has expired.", reason_code="jwt_expired")
 
         nbf = claims.get("nbf")
         if nbf is not None:
             if isinstance(nbf, bool) or not isinstance(nbf, (int, float)):
-                raise AuthError("JWT has invalid nbf claim.")
+                raise AuthError("JWT has invalid nbf claim.", reason_code="invalid_nbf")
             if now + self._leeway < float(nbf):
-                raise AuthError("JWT is not yet valid.")
+                raise AuthError("JWT is not yet valid.", reason_code="jwt_not_yet_valid")
+
+        iat = claims.get("iat")
+        if iat is not None:
+            if isinstance(iat, bool) or not isinstance(iat, (int, float)):
+                raise AuthError("JWT has invalid iat claim.", reason_code="invalid_iat")
+            if now + self._leeway < float(iat):
+                raise AuthError("JWT issued-at timestamp is in the future.", reason_code="jwt_iat_future")
 
         iss = claims.get("iss")
         if not isinstance(iss, str) or _normalize_issuer(iss) != self._issuer:
-            raise AuthError("JWT issuer does not match configured Clerk issuer.")
+            raise AuthError(
+                "JWT issuer does not match configured Clerk issuer.",
+                reason_code="issuer_mismatch",
+            )
 
         if self._audience is not None:
             aud = claims.get("aud")
@@ -240,11 +275,14 @@ class ClerkJwksVerifier:
             else:
                 aud_ok = False
             if not aud_ok:
-                raise AuthError("JWT audience does not match configured audience.")
+                raise AuthError(
+                    "JWT audience does not match configured audience.",
+                    reason_code="audience_mismatch",
+                )
 
         sub = claims.get("sub")
         if not isinstance(sub, str) or not sub.strip():
-            raise AuthError("JWT is missing subject claim.")
+            raise AuthError("JWT is missing subject claim.", reason_code="missing_sub")
 
         return VerifiedIdentity(user_digest=sha256_user_digest(sub.strip()), exp=int(exp))
 

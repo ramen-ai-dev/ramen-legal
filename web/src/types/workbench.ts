@@ -435,7 +435,7 @@ export interface OfficeDialogLike {
 }
 
 export interface ClerkSessionLike {
-  getToken: () => Promise<string | null>;
+  getToken: (options?: { skipCache?: boolean }) => Promise<string | null>;
 }
 
 export interface ClerkRuntimeLike {
@@ -443,6 +443,7 @@ export interface ClerkRuntimeLike {
   version?: string;
   session?: ClerkSessionLike | null;
   load: (options?: { ui?: { ClerkUI?: unknown } }) => Promise<void>;
+  handleRedirectCallback?: (params?: Record<string, unknown>) => Promise<unknown>;
   openSignIn: (options?: { fallbackRedirectUrl?: string }) => void;
   closeSignIn?: () => void;
   signOut: (options?: { redirectUrl?: string }) => Promise<void>;

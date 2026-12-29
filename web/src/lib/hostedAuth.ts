@@ -5,7 +5,9 @@
  * Security guarantees:
  * - Zero Clerk script loads in --mode local (strictly lazy in --mode hosted only).
  * - Uses Clerk Core 3 (@clerk/ui@1 + @clerk/clerk-js@6) loaded strictly from CLERK_FRONTEND_API_URL.
- * - Application code holds JWTs strictly in memory and NEVER writes them to browser storage or cookies.
+ * - Application code holds JWTs strictly in memory, fetches a fresh session JWT via
+ *   clerk.session.getToken() right before each /api/* call, and NEVER writes JWTs to browser
+ *   storage or app cookies.
  */
 
 import type { ClerkRuntimeLike } from "../types/workbench";
@@ -127,11 +129,95 @@ export function hasClerkRedirectCallbackParams(): boolean {
     "__clerk_created_session",
     "__clerk_ticket",
     "__clerk_db_jwt",
+    "code",
   ];
   if (callbackKeys.some((key) => search.has(key))) {
     return true;
   }
-  return window.location.hash.includes("sso-callback");
+  return (
+    window.location.hash.includes("sso-callback") ||
+    window.location.pathname.includes("sso-callback")
+  );
+}
+
+/**
+ * Read-only check for Clerk's own first-party __client_uat session indicator (set by Clerk
+ * Production on the shared root domain after Microsoft OAuth completes). Never writes cookies.
+ */
+export function hasActiveClerkClientHint(): boolean {
+  if (typeof document === "undefined") {
+    return false;
+  }
+  const raw = document.cookie || "";
+  if (!raw) {
+    return false;
+  }
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const name = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (name === "__client_uat" || name.startsWith("__client_uat_")) {
+      const parsed = Number(val);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Read-only check for browser navigation returning from Clerk FAPI, Accounts Portal, or Microsoft SSO.
+ */
+export function hasClerkOrMicrosoftReferrer(frontendApiUrl?: string): boolean {
+  if (typeof document === "undefined" || !document.referrer) {
+    return false;
+  }
+  let refHost = "";
+  try {
+    refHost = new URL(document.referrer).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (!refHost) {
+    return false;
+  }
+  if (
+    refHost === "login.microsoftonline.com" ||
+    refHost === "login.live.com" ||
+    refHost.endsWith(".clerk.accounts.dev")
+  ) {
+    return true;
+  }
+  if (frontendApiUrl) {
+    try {
+      const fapiHost = new URL(frontendApiUrl).hostname.toLowerCase();
+      if (refHost === fapiHost) {
+        return true;
+      }
+      if (fapiHost.startsWith("clerk.")) {
+        const accountsHost = `accounts.${fapiHost.slice("clerk.".length)}`;
+        if (refHost === accountsHost) {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore malformed frontendApiUrl.
+    }
+  }
+  return false;
+}
+
+export function shouldAutoResumeHostedClerk(config: HostedClerkConfig): boolean {
+  if (!hasHostedClerkConfig(config)) {
+    return false;
+  }
+  return (
+    hasClerkRedirectCallbackParams() ||
+    hasActiveClerkClientHint() ||
+    hasClerkOrMicrosoftReferrer(config.frontendApiUrl)
+  );
 }
 
 export async function loadHostedClerkCore3(
@@ -178,18 +264,111 @@ export async function loadHostedClerkCore3(
   return clerkLoadPromise;
 }
 
+function waitForHydratedSessionToken(
+  clerk: ClerkRuntimeLike,
+  waitTimeoutMs = 3000,
+): Promise<string | null> {
+  if (clerk.session) {
+    return clerk.session
+      .getToken()
+      .then((tok) => (tok && tok.trim() ? tok.trim() : null))
+      .catch(() => null);
+  }
+  if (typeof clerk.addListener !== "function") {
+    return Promise.resolve(null);
+  }
+  return new Promise<string | null>((resolve) => {
+    let settled = false;
+    let unsub: (() => void) | null = null;
+    const finish = (token: string | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      if (unsub) {
+        try {
+          unsub();
+        } catch {
+          // Ignore cleanup errors.
+        }
+        unsub = null;
+      }
+      resolve(token);
+    };
+
+    const timer = window.setTimeout(() => finish(null), waitTimeoutMs);
+    unsub = clerk.addListener((state) => {
+      if (settled || !state?.session) {
+        return;
+      }
+      void state.session
+        .getToken()
+        .then((tok) => {
+          if (tok && tok.trim()) {
+            finish(tok.trim());
+          }
+        })
+        .catch(() => {
+          // Wait for subsequent event or timeout.
+        });
+    });
+  });
+}
+
 export async function resumeHostedClerkSession(
   config: HostedClerkConfig,
+  waitTimeoutMs = 3000,
 ): Promise<string | null> {
   if (!hasHostedClerkConfig(config)) {
     return null;
   }
   const clerk = await loadHostedClerkCore3(config);
-  if (clerk.session) {
-    const token = await clerk.session.getToken();
-    return token && token.trim() ? token.trim() : null;
+
+  if (
+    typeof window !== "undefined" &&
+    (window.location.hash.includes("sso-callback") ||
+      window.location.pathname.includes("sso-callback")) &&
+    typeof clerk.handleRedirectCallback === "function"
+  ) {
+    try {
+      await clerk.handleRedirectCallback({
+        afterSignInUrl: window.location.origin + "/",
+        afterSignUpUrl: window.location.origin + "/",
+      });
+    } catch {
+      // Proceed to inspect hydrated session cleanly.
+    }
   }
-  return null;
+
+  return waitForHydratedSessionToken(clerk, waitTimeoutMs);
+}
+
+/**
+ * Fetch a fresh short-lived Clerk session JWT strictly in memory right before each /api/* request.
+ * On a 401 retry, pass skipCache=true to force Clerk to mint a brand-new JWT.
+ */
+export async function getFreshHostedToken(options: {
+  skipCache?: boolean;
+  fallbackToken?: string | null;
+} = {}): Promise<string | null> {
+  const skipCache = Boolean(options.skipCache);
+  const clerk = typeof window !== "undefined" ? window.Clerk : undefined;
+  if (clerk?.session && typeof clerk.session.getToken === "function") {
+    try {
+      const fresh = await clerk.session.getToken(skipCache ? { skipCache: true } : undefined);
+      if (fresh && fresh.trim()) {
+        return fresh.trim();
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  if (skipCache) {
+    return null;
+  }
+  return options.fallbackToken && options.fallbackToken.trim()
+    ? options.fallbackToken.trim()
+    : null;
 }
 
 export async function signOutHostedClerk(): Promise<void> {
@@ -399,7 +578,7 @@ export async function startHostedSignIn(params: {
     });
 
     clerk.openSignIn({
-      fallbackRedirectUrl: window.location.href,
+      fallbackRedirectUrl: window.location.origin + "/",
     });
     return;
   }

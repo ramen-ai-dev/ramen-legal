@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import re
 import stat
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import httpx
+import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi.testclient import TestClient
@@ -77,6 +80,7 @@ class EphemeralRsaIssuer:
         sub: str = "user_alpha_001",
         iss: str | None = None,
         exp: int | None = None,
+        iat: int | None = None,
         nbf: int | None = None,
         aud: str | list[str] | None = None,
         alg: str = "RS256",
@@ -92,7 +96,7 @@ class EphemeralRsaIssuer:
         claims: dict[str, object] = {
             "sub": sub,
             "iss": self.issuer if iss is None else iss,
-            "iat": now - 10,
+            "iat": (now - 10) if iat is None else iat,
             "exp": (now + 300) if exp is None else exp,
         }
         if nbf is not None:
@@ -185,14 +189,14 @@ def test_hosted_health_and_public_routes_and_csp(tmp_path: Path) -> None:
     assert "sessionStorage" not in dialog.text
     assert "document.cookie" not in dialog.text
 
-    # Frontend hostedAuth.ts uses Clerk Core 3 and never writes JWTs to storage or cookies.
+    # Frontend hostedAuth.ts uses Clerk Core 3 and never writes JWTs to storage or app cookies.
     hosted_auth_src = (REPO_ROOT / "web" / "src" / "lib" / "hostedAuth.ts").read_text(encoding="utf-8")
     assert "/npm/@clerk/ui@1/dist/ui.browser.js" in hosted_auth_src
     assert "/npm/@clerk/clerk-js@6/dist/clerk.browser.js" in hosted_auth_src
     assert "@clerk/clerk-js@5" not in hosted_auth_src
     assert "localStorage" not in hosted_auth_src
     assert "sessionStorage" not in hosted_auth_src
-    assert "document.cookie" not in hosted_auth_src
+    assert re.search(r"document\.cookie\s*=", hosted_auth_src) is None
 
     # Dynamic custom CLERK_FRONTEND_API_URL updates CSP without hardcoding.
     custom_client = _build_hosted_client(
@@ -267,6 +271,57 @@ def test_hosted_jwt_verification_rejects_all_invalid_tokens(tmp_path: Path) -> N
     )
     assert ok_precheck.status_code == 200
     assert ok_precheck.json()["has_unresolved_cite_placeholders"] is True
+
+
+def test_hosted_jwt_clock_skew_leeway_issuer_normalization_and_safe_logging(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    issuer = EphemeralRsaIssuer()
+    verifier = ClerkJwksVerifier(
+        jwks_url=TEST_JWKS_URL,
+        issuer=TEST_ISSUER + "/",
+        transport=issuer.transport(),
+    )
+    app = create_app(
+        mode="local",
+        deployment_mode="hosted",
+        public_origin=HOSTED_ORIGIN,
+        data_dir=tmp_path / "skew_state",
+        jwt_verifier=verifier,
+        clerk_publishable_key="pk_test_isolated_legal_demo",
+        clerk_frontend_api_url="https://clerk.legal.ramenai.dev",
+    )
+    client = TestClient(app, base_url=HOSTED_ORIGIN)
+    base_headers = {"Host": HOSTED_HOST, "X-Forwarded-Proto": "https"}
+    now = int(time.time())
+
+    # Trailing-slash normalization on CLERK_ISSUER + 30s leeway for exp/nbf/iat all succeed.
+    for token in (
+        issuer.sign(sub="user_skew_1", iss=TEST_ISSUER, exp=now - 15),
+        issuer.sign(sub="user_skew_2", iss=TEST_ISSUER + "/", nbf=now + 15),
+        issuer.sign(sub="user_skew_3", iss=TEST_ISSUER, iat=now + 15),
+    ):
+        resp = client.get("/api/usage", headers={**base_headers, "Authorization": f"Bearer {token}"})
+        assert resp.status_code == 200
+
+    # Beyond 30s leeway is rejected with 401 and logs only safe non-secret reason codes.
+    expired_sub = "user_secret_expired_99104"
+    expired_tok = issuer.sign(sub=expired_sub, exp=now - 45)
+    future_nbf_tok = issuer.sign(sub="user_skew_nbf", nbf=now + 45)
+    future_iat_tok = issuer.sign(sub="user_skew_iat", iat=now + 45)
+
+    with caplog.at_level(logging.WARNING, logger="ramen_legal.auth"):
+        assert client.get("/api/usage", headers={**base_headers, "Authorization": f"Bearer {expired_tok}"}).status_code == 401
+        assert client.get("/api/usage", headers={**base_headers, "Authorization": f"Bearer {future_nbf_tok}"}).status_code == 401
+        assert client.get("/api/usage", headers={**base_headers, "Authorization": f"Bearer {future_iat_tok}"}).status_code == 401
+
+    joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "reason=jwt_expired" in joined_logs
+    assert "reason=jwt_not_yet_valid" in joined_logs
+    assert "reason=jwt_iat_future" in joined_logs
+    assert expired_tok not in joined_logs
+    assert expired_sub not in joined_logs
 
 
 def test_hosted_per_user_sha256_quota_isolation_and_zero_leak_on_disk(tmp_path: Path) -> None:

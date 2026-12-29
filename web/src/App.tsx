@@ -2,9 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, VerticalWorkbenchClient, readBootPayload } from "./lib/apiClient";
 import {
   canUseOfficeDialog,
-  hasClerkRedirectCallbackParams,
+  getFreshHostedToken,
   hasHostedClerkConfig,
   resumeHostedClerkSession,
+  shouldAutoResumeHostedClerk,
   signOutHostedClerk,
   startHostedSignIn,
 } from "./lib/hostedAuth";
@@ -61,6 +62,7 @@ export function App() {
   const [hostedJwt, setHostedJwt] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState<boolean>(false);
   const hostedJwtRef = useRef<string | null>(null);
+  const autoResumeAttemptedRef = useRef<boolean>(false);
   hostedJwtRef.current = hostedJwt;
 
   const client = useMemo(
@@ -68,7 +70,17 @@ export function App() {
       new VerticalWorkbenchClient({
         deploymentMode: isHostedMode ? "hosted" : "local",
         localToken: boot.token,
-        getBearerToken: () => hostedJwtRef.current,
+        getBearerToken: async (opts) => {
+          const fresh = await getFreshHostedToken({
+            skipCache: Boolean(opts?.skipCache),
+            fallbackToken: hostedJwtRef.current,
+          });
+          if (fresh && fresh !== hostedJwtRef.current) {
+            hostedJwtRef.current = fresh;
+            setHostedJwt(fresh);
+          }
+          return fresh;
+        },
       }),
     [isHostedMode, boot.token],
   );
@@ -169,24 +181,26 @@ export function App() {
   }, [isHostedMode, hostedJwt, refreshComplianceRecord]);
 
   useEffect(() => {
+    if (autoResumeAttemptedRef.current) {
+      return;
+    }
+    const clerkConfig = {
+      publishableKey: boot.clerkPublishableKey,
+      frontendApiUrl: boot.clerkFrontendApiUrl,
+    };
     if (
       !isHostedMode ||
       hostedJwt ||
       canUseOfficeDialog() ||
-      !hasClerkRedirectCallbackParams() ||
-      !hasHostedClerkConfig({
-        publishableKey: boot.clerkPublishableKey,
-        frontendApiUrl: boot.clerkFrontendApiUrl,
-      })
+      !hasHostedClerkConfig(clerkConfig) ||
+      !shouldAutoResumeHostedClerk(clerkConfig)
     ) {
       return;
     }
+    autoResumeAttemptedRef.current = true;
     let cancelled = false;
     setAuthBusy(true);
-    void resumeHostedClerkSession({
-      publishableKey: boot.clerkPublishableKey,
-      frontendApiUrl: boot.clerkFrontendApiUrl,
-    })
+    void resumeHostedClerkSession(clerkConfig)
       .then((jwt) => {
         if (!cancelled && jwt) {
           hostedJwtRef.current = jwt;
