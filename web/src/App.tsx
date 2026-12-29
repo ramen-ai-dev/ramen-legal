@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, VerticalWorkbenchClient, readBootPayload } from "./lib/apiClient";
-import { signInWithHostedDialog } from "./lib/hostedAuth";
+import {
+  canUseOfficeDialog,
+  hasClerkRedirectCallbackParams,
+  hasHostedClerkConfig,
+  resumeHostedClerkSession,
+  signOutHostedClerk,
+  startHostedSignIn,
+} from "./lib/hostedAuth";
 import {
   detectHost,
   jumpToWordParagraph,
@@ -161,13 +168,58 @@ export function App() {
     }
   }, [isHostedMode, hostedJwt, refreshComplianceRecord]);
 
+  useEffect(() => {
+    if (
+      !isHostedMode ||
+      hostedJwt ||
+      canUseOfficeDialog() ||
+      !hasClerkRedirectCallbackParams() ||
+      !hasHostedClerkConfig({
+        publishableKey: boot.clerkPublishableKey,
+        frontendApiUrl: boot.clerkFrontendApiUrl,
+      })
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setAuthBusy(true);
+    void resumeHostedClerkSession({
+      publishableKey: boot.clerkPublishableKey,
+      frontendApiUrl: boot.clerkFrontendApiUrl,
+    })
+      .then((jwt) => {
+        if (!cancelled && jwt) {
+          hostedJwtRef.current = jwt;
+          setHostedJwt(jwt);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setErrorMessage(err instanceof Error ? err.message : "Unable to complete sign-in.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setAuthBusy(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHostedMode, hostedJwt, boot.clerkPublishableKey, boot.clerkFrontendApiUrl]);
+
   const handleHostedSignIn = async () => {
     setAuthBusy(true);
     setErrorMessage(null);
     try {
-      const jwt = await signInWithHostedDialog();
-      hostedJwtRef.current = jwt;
-      setHostedJwt(jwt);
+      await startHostedSignIn({
+        publishableKey: boot.clerkPublishableKey,
+        frontendApiUrl: boot.clerkFrontendApiUrl,
+        onToken: (jwt) => {
+          hostedJwtRef.current = jwt;
+          setHostedJwt(jwt);
+        },
+      });
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : "Sign-in did not complete.");
     } finally {
@@ -185,6 +237,7 @@ export function App() {
     setShadow(null);
     setUsage(null);
     setErrorMessage(null);
+    void signOutHostedClerk();
   };
 
   const buildEmailContext = (): EmailContextPayload => ({

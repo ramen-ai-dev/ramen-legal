@@ -169,15 +169,21 @@ def _render_auth_dialog_html(
       var mountEl = document.getElementById("clerk-mount");
       var completeBtn = document.getElementById("complete-btn");
 
+      var delivered = false;
+
       function setStatus(text) {{
         if (statusEl) statusEl.textContent = text;
       }}
 
       function deliverToken(jwt) {{
+        if (delivered) {{
+          return;
+        }}
         if (!jwt || typeof jwt !== "string") {{
           setStatus("Sign-in did not return a session token. Please retry.");
           return;
         }}
+        delivered = true;
         var payload = JSON.stringify({{ type: "ramen_auth_token", token: jwt }});
         if (
           typeof window.Office !== "undefined" &&
@@ -200,6 +206,49 @@ def _render_auth_dialog_html(
 
       window.__deliverHostedToken = deliverToken;
 
+      function loadScript(src, attrs, onLoad, onError) {{
+        var script = document.createElement("script");
+        script.async = true;
+        script.crossOrigin = "anonymous";
+        if (attrs) {{
+          Object.keys(attrs).forEach(function (k) {{
+            script.setAttribute(k, attrs[k]);
+          }});
+        }}
+        script.src = src;
+        script.onload = onLoad;
+        script.onerror = onError;
+        document.head.appendChild(script);
+      }}
+
+      function bootClerkCore3() {{
+        if (!window.Clerk) {{
+          setStatus("Identity script loaded without Clerk runtime.");
+          return;
+        }}
+        var uiCtor = window.__internal_ClerkUICtor;
+        var loadOpts = uiCtor ? {{ ui: {{ ClerkUI: uiCtor }} }} : {{}};
+        window.Clerk.load(loadOpts).then(function () {{
+          if (window.Clerk.session) {{
+            setStatus("Active session found. Issuing short-lived token...");
+            window.Clerk.session.getToken().then(deliverToken);
+            return;
+          }}
+          setStatus("Sign in with your ramen legal account below.");
+          window.Clerk.mountSignIn(mountEl, {{
+            routing: "virtual",
+            fallbackRedirectUrl: window.location.href,
+          }});
+          window.Clerk.addListener(function (state) {{
+            if (!delivered && state && state.session) {{
+              state.session.getToken().then(deliverToken);
+            }}
+          }});
+        }}).catch(function () {{
+          setStatus("Unable to initialize sign-in right now. Please try again.");
+        }});
+      }}
+
       function initClerk() {{
         if (typeof window.__HOSTED_DIALOG_TEST_TOKEN__ === "string" && window.__HOSTED_DIALOG_TEST_TOKEN__) {{
           setStatus("Ready to complete sign-in.");
@@ -215,39 +264,20 @@ def _render_auth_dialog_html(
           return;
         }}
 
-        var script = document.createElement("script");
-        script.async = true;
-        script.crossOrigin = "anonymous";
-        script.setAttribute("data-clerk-publishable-key", PUBLISHABLE_KEY);
-        script.src = FRONTEND_API + "/npm/@clerk/clerk-js@5/dist/clerk.browser.js";
-        script.onload = function () {{
-          if (!window.Clerk) {{
-            setStatus("Identity script loaded without Clerk runtime.");
-            return;
-          }}
-          window.Clerk.load().then(function () {{
-            if (window.Clerk.session) {{
-              setStatus("Active session found. Issuing short-lived token...");
-              window.Clerk.session.getToken().then(deliverToken);
-              return;
-            }}
-            setStatus("Sign in with your ramen legal account below.");
-            window.Clerk.mountSignIn(mountEl, {{
-              fallbackRedirectUrl: window.location.href,
-            }});
-            window.Clerk.addListener(function (state) {{
-              if (state && state.session) {{
-                state.session.getToken().then(deliverToken);
-              }}
-            }});
-          }}).catch(function () {{
-            setStatus("Unable to initialize sign-in right now. Please try again.");
-          }});
-        }};
-        script.onerror = function () {{
+        var uiSrc = FRONTEND_API + "/npm/@clerk/ui@1/dist/ui.browser.js";
+        var jsSrc = FRONTEND_API + "/npm/@clerk/clerk-js@6/dist/clerk.browser.js";
+        var onLoadError = function () {{
           setStatus("Unable to load the sign-in service. Check network connectivity.");
         }};
-        document.head.appendChild(script);
+
+        loadScript(uiSrc, null, function () {{
+          loadScript(
+            jsSrc,
+            {{ "data-clerk-publishable-key": PUBLISHABLE_KEY }},
+            bootClerkCore3,
+            onLoadError
+          );
+        }}, onLoadError);
       }}
 
       function startAuth() {{
@@ -462,6 +492,7 @@ def create_app(
         jwt_verifier=verifier,
         allowed_hosts=allowed_hosts,
         allowed_origins=allowed_origins,
+        clerk_frontend_api_url=resolved_fapi if deployment_mode == "hosted" else "",
         extra_frame_ancestors=frame_ancestors,
         ip_rate_limiter=ip_limiter,
         user_rate_limiter=user_limiter,

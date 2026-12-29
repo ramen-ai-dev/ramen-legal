@@ -179,6 +179,21 @@ def is_office_static_asset_path(path: str) -> bool:
     return any(path.startswith(prefix) for prefix in _OFFICE_STATIC_PREFIXES)
 
 
+def _clerk_csp_origins(clerk_frontend_api_url: str) -> list[str]:
+    """Derive normalized Clerk Frontend API origin (and companion accounts portal origin) for CSP."""
+    origins: list[str] = []
+    norm = _normalize_origin(clerk_frontend_api_url)
+    if norm:
+        origins.append(norm)
+        parsed = urlparse(norm)
+        host = (parsed.hostname or "").lower()
+        if host.startswith("clerk.") and len(host) > len("clerk."):
+            accounts_origin = f"{parsed.scheme.lower()}://accounts.{host[len('clerk.'):]}"
+            if accounts_origin not in origins:
+                origins.append(accounts_origin)
+    return origins
+
+
 def build_frame_ancestors_csp(extra_ancestors: Iterable[str] = ()) -> str:
     """Build strict Content-Security-Policy frame-ancestors header for Office on the Web."""
     ancestors = list(OFFICE_WEB_FRAME_ANCESTORS)
@@ -187,6 +202,52 @@ def build_frame_ancestors_csp(extra_ancestors: Iterable[str] = ()) -> str:
         if cleaned and cleaned not in ancestors:
             ancestors.append(cleaned)
     return "frame-ancestors " + " ".join(ancestors)
+
+
+def build_hosted_csp(
+    *,
+    clerk_frontend_api_url: str = "",
+    extra_frame_ancestors: Iterable[str] = (),
+) -> str:
+    """Build dynamic production CSP permitting Clerk Core 3 + Microsoft Office Web hosts."""
+    clerk_origins = _clerk_csp_origins(clerk_frontend_api_url)
+    clerk_suffix = (" " + " ".join(clerk_origins)) if clerk_origins else ""
+    ancestors_directive = build_frame_ancestors_csp(extra_frame_ancestors)
+    directives = [
+        "default-src 'self'",
+        "base-uri 'self'",
+        "object-src 'none'",
+        (
+            "script-src 'self' 'unsafe-inline' https://appsforoffice.microsoft.com"
+            f"{clerk_suffix} https://*.clerk.accounts.dev https://*.clerk.com"
+            " https://*.protect.clerk.com https://challenges.cloudflare.com"
+        ),
+        (
+            "style-src 'self' 'unsafe-inline'"
+            f"{clerk_suffix} https://*.clerk.accounts.dev https://*.clerk.com"
+        ),
+        (
+            "connect-src 'self' https://appsforoffice.microsoft.com"
+            f"{clerk_suffix} https://*.clerk.accounts.dev https://*.clerk.com"
+            " https://clerk-telemetry.com https://*.protect.clerk.com:* https://challenges.cloudflare.com"
+        ),
+        (
+            "img-src 'self' data: blob: https://img.clerk.com"
+            f"{clerk_suffix} https://*.clerk.accounts.dev https://*.clerk.com"
+        ),
+        (
+            "font-src 'self' data:"
+            f"{clerk_suffix} https://*.clerk.accounts.dev https://*.clerk.com"
+        ),
+        "worker-src 'self' blob:",
+        (
+            "frame-src 'self'"
+            f"{clerk_suffix} https://*.clerk.accounts.dev https://*.clerk.com"
+            " https://*.protect.clerk.com https://challenges.cloudflare.com"
+        ),
+        ancestors_directive,
+    ]
+    return "; ".join(directives)
 
 
 def inject_boot_payload(html: str, boot_data: Mapping[str, Any]) -> str:
@@ -226,6 +287,7 @@ class WorkbenchSecurityMiddleware:
         jwt_verifier: ClerkJwksVerifier | None = None,
         allowed_hosts: frozenset[str],
         allowed_origins: frozenset[str],
+        clerk_frontend_api_url: str = "",
         extra_frame_ancestors: Iterable[str] = (),
         ip_rate_limiter: SlidingWindowRateLimiter | None = None,
         user_rate_limiter: SlidingWindowRateLimiter | None = None,
@@ -245,7 +307,14 @@ class WorkbenchSecurityMiddleware:
         self.jwt_verifier = jwt_verifier
         self.allowed_hosts = allowed_hosts
         self.allowed_origins = allowed_origins
-        self.frame_ancestors_csp = build_frame_ancestors_csp(extra_frame_ancestors)
+        self.frame_ancestors_csp = (
+            build_hosted_csp(
+                clerk_frontend_api_url=clerk_frontend_api_url,
+                extra_frame_ancestors=extra_frame_ancestors,
+            )
+            if deployment_mode == "hosted"
+            else build_frame_ancestors_csp(extra_frame_ancestors)
+        )
         self.ip_rate_limiter = ip_rate_limiter
         self.user_rate_limiter = user_rate_limiter
         self.require_https_proxy = require_https_proxy

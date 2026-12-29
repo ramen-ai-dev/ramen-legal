@@ -114,6 +114,7 @@ def _build_hosted_client(
     rsa_issuer: EphemeralRsaIssuer,
     *,
     audience: str | None = None,
+    clerk_frontend_api_url: str = "https://clerk.legal.ramenai.dev",
     ip_rpm: int = 200,
     user_rpm: int = 200,
     monthly_limit: int = 20,
@@ -131,7 +132,7 @@ def _build_hosted_client(
         data_dir=tmp_path / "hosted_state",
         jwt_verifier=verifier,
         clerk_publishable_key="pk_test_isolated_legal_demo",
-        clerk_frontend_api_url="https://clerk.legal.example",
+        clerk_frontend_api_url=clerk_frontend_api_url,
         ip_rate_limit_rpm=ip_rpm,
         user_rate_limit_rpm=user_rpm,
         monthly_limit=monthly_limit,
@@ -155,19 +156,53 @@ def test_hosted_health_and_public_routes_and_csp(tmp_path: Path) -> None:
     assert '"deploymentMode":"hosted"' in root.text
     assert '"token":""' in root.text
     csp = root.headers.get("content-security-policy", "")
+    assert "script-src" in csp
+    assert "connect-src" in csp
+    assert "frame-src" in csp
+    assert "img-src" in csp
+    assert "worker-src 'self' blob:" in csp
+    assert "https://clerk.legal.ramenai.dev" in csp
+    assert "https://accounts.legal.ramenai.dev" in csp
+    assert "https://*.protect.clerk.com:*" in csp
+    assert "https://challenges.cloudflare.com" in csp
+    assert "https://img.clerk.com" in csp
+    assert "https://clerk-telemetry.com" in csp
     assert "frame-ancestors" in csp
     assert HOSTED_ORIGIN in csp
     assert "https://*.officeapps.live.com" in csp
     assert "https://*.office.com" in csp
     assert "strict-transport-security" in root.headers
 
-    # /auth/dialog is publicly reachable and uses messageParent without storage writes.
+    # /auth/dialog is publicly reachable, loads Clerk Core 3 (@clerk/ui@1 + @clerk/clerk-js@6),
+    # and delivers tokens via messageParent without browser storage or cookie writes.
     dialog = client.get("/auth/dialog", headers={"Host": HOSTED_HOST})
     assert dialog.status_code == 200
     assert "Office.context.ui.messageParent" in dialog.text
+    assert "/npm/@clerk/ui@1/dist/ui.browser.js" in dialog.text
+    assert "/npm/@clerk/clerk-js@6/dist/clerk.browser.js" in dialog.text
+    assert "@clerk/clerk-js@5" not in dialog.text
     assert "localStorage" not in dialog.text
     assert "sessionStorage" not in dialog.text
     assert "document.cookie" not in dialog.text
+
+    # Frontend hostedAuth.ts uses Clerk Core 3 and never writes JWTs to storage or cookies.
+    hosted_auth_src = (REPO_ROOT / "web" / "src" / "lib" / "hostedAuth.ts").read_text(encoding="utf-8")
+    assert "/npm/@clerk/ui@1/dist/ui.browser.js" in hosted_auth_src
+    assert "/npm/@clerk/clerk-js@6/dist/clerk.browser.js" in hosted_auth_src
+    assert "@clerk/clerk-js@5" not in hosted_auth_src
+    assert "localStorage" not in hosted_auth_src
+    assert "sessionStorage" not in hosted_auth_src
+    assert "document.cookie" not in hosted_auth_src
+
+    # Dynamic custom CLERK_FRONTEND_API_URL updates CSP without hardcoding.
+    custom_client = _build_hosted_client(
+        tmp_path / "custom",
+        issuer,
+        clerk_frontend_api_url="https://clerk.custom-firm.example",
+    )
+    custom_csp = custom_client.get("/", headers={"Host": HOSTED_HOST}).headers.get("content-security-policy", "")
+    assert "https://clerk.custom-firm.example" in custom_csp
+    assert "https://accounts.custom-firm.example" in custom_csp
 
     # Unlisted Host rejected with 403.
     bad_host = client.get("/", headers={"Host": "evil.example"})

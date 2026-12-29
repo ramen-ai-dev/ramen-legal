@@ -434,9 +434,26 @@ export interface OfficeDialogLike {
   close: () => void;
 }
 
+export interface ClerkSessionLike {
+  getToken: () => Promise<string | null>;
+}
+
+export interface ClerkRuntimeLike {
+  loaded?: boolean;
+  version?: string;
+  session?: ClerkSessionLike | null;
+  load: (options?: { ui?: { ClerkUI?: unknown } }) => Promise<void>;
+  openSignIn: (options?: { fallbackRedirectUrl?: string }) => void;
+  closeSignIn?: () => void;
+  signOut: (options?: { redirectUrl?: string }) => Promise<void>;
+  addListener: (cb: (state: { session?: ClerkSessionLike | null }) => void) => () => void;
+}
+
 declare global {
   interface Window {
     __WORKBENCH_BOOT__?: BootPayload;
+    __internal_ClerkUICtor?: unknown;
+    Clerk?: ClerkRuntimeLike;
     Office?: {
       AsyncResultStatus?: { Succeeded: string; Failed?: string };
       CoercionType?: { Text: string };
