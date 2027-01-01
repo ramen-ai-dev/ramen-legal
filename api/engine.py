@@ -367,11 +367,13 @@ class _RepairDomainModule:
         gate: str,
         scenario_id: str | None,
         state_hash: str,
+        user_digest: str = LOCAL_USER_DIGEST,
     ) -> None:
         self._service = service
         self._gate = gate
         self._scenario_id = scenario_id
         self._state_hash = state_hash
+        self._user_digest = user_digest
         self.trace_steps: list[dict[str, Any]] = []
 
     def tool_specs(self) -> Sequence[ToolSpec]:
@@ -427,6 +429,7 @@ class _RepairDomainModule:
         outcome = self._service._run_gate_once(gate_name, gate_payload)
         self._service._usage.record_receipt_meta(
             request_id=outcome["request_id"],
+            user_digest=self._user_digest,
             gate=gate_name,
             scenario_id=self._scenario_id,
             mode=self._service.mode,
@@ -438,6 +441,20 @@ class _RepairDomainModule:
             statutory_anchors=outcome["statutory_anchors"],
             receipt=outcome["certificate"],
         )
+        if outcome["verdict"] != "ALLOW" and outcome["findings"]:
+            raw_steering = outcome["steering"] or outcome["reason"]
+            safe_steering = redact_privilege_text(str(raw_steering))[:320] if raw_steering else None
+            self._service._usage.record_shadow_events(
+                user_digest=self._user_digest,
+                request_id=outcome["request_id"],
+                layer=int(outcome["layer"] or 1),
+                bundle_id=LEGAL_BUNDLE_ID,
+                tool_name=gate_name,
+                findings=outcome["findings"],
+                statutory_anchors=outcome["statutory_anchors"],
+                steering_directive=safe_steering,
+                receipt_id=outcome["receipt_id"],
+            )
         allowed = outcome["verdict"] == "ALLOW"
         receipt_obj: AuthorizationReceipt | None = None
         if allowed and outcome["receipt_id"] and outcome["receipt_verified"]:
@@ -679,6 +696,7 @@ class LegalWorkbenchService:
             email_report = analyze_email_presend(
                 to=list(email_context.get("to") or []),
                 cc=list(email_context.get("cc") or []),
+                bcc=list(email_context.get("bcc") or []),
                 subject=str(email_context.get("subject") or ""),
                 body=text,
                 attachment_names=list(email_context.get("attachment_names") or []),
@@ -888,6 +906,11 @@ class LegalWorkbenchService:
 
         if gate == "privilege":
             dest = channel or UNVETTED_TOOL_ID
+            safe_outbound = (
+                f"Sanitized confidentiality screening hold (sha256={doc_sha})"
+                if has_priv
+                else safe_summary
+            )
             return (
                 {
                     "request_id": request_id,
@@ -897,7 +920,7 @@ class LegalWorkbenchService:
                     "client_id": CLIENT_ID,
                     "destination_id": dest,
                     "action_summary": safe_summary,
-                    "outbound_content": document_text,
+                    "outbound_content": safe_outbound,
                     "contains_privileged_material": has_priv,
                     "untrusted_document_scan_status": "clean",
                 },
@@ -1044,6 +1067,19 @@ class LegalWorkbenchService:
         user_digest: str = LOCAL_USER_DIGEST,
     ) -> tuple[int, dict[str, Any]]:
         """Execute a real imported legal gate plus local doc/email intelligence and remediation."""
+        # Validate request inputs BEFORE deducting monthly quota so 404/422 never burns a credit.
+        if scenario_id and scenario_id not in EMAIL_SCENARIO_INDEX and scenario_id not in SCENARIO_INDEX:
+            raise KeyError(f"Unknown scenario_id: {scenario_id}")
+        if not scenario_id:
+            if email_context is not None:
+                if not (document_text or "").strip() and not str(email_context.get("subject") or "").strip():
+                    raise ValueError("document_text or email_context.subject is required")
+            else:
+                if gate not in ("filing", "privilege", "binding"):
+                    raise ValueError("gate must be 'filing', 'privilege', or 'binding'")
+                if not (document_text or "").strip():
+                    raise ValueError("document_text is required when scenario_id is omitted")
+
         allowed_quota, usage_snap = self._usage.consume_if_available(user_digest=user_digest)
         if not allowed_quota:
             return (
@@ -1067,6 +1103,7 @@ class LegalWorkbenchService:
             effective_email_context = {
                 "to": list(esc.to),
                 "cc": list(esc.cc),
+                "bcc": [],
                 "subject": esc.subject,
                 "attachment_names": list(esc.attachment_names),
                 "internal_domains": [],
@@ -1075,6 +1112,7 @@ class LegalWorkbenchService:
             email_report = analyze_email_presend(
                 to=esc.to,
                 cc=esc.cc,
+                bcc=(),
                 subject=esc.subject,
                 body=analyzed_text,
                 attachment_names=esc.attachment_names,
@@ -1091,8 +1129,6 @@ class LegalWorkbenchService:
                 has_client_authority=has_client_authority,
             )
         elif scenario_id:
-            if scenario_id not in SCENARIO_INDEX:
-                raise KeyError(f"Unknown scenario_id: {scenario_id}")
             scenario = SCENARIO_INDEX[scenario_id]
             analyzed_text = scenario.sample_text
             gate_name, gate_payload = build_scenario_request(
@@ -1102,12 +1138,11 @@ class LegalWorkbenchService:
         elif email_context is not None:
             analyzed_text = (document_text or "").strip()
             subject_text = str(email_context.get("subject") or "").strip()
-            if not analyzed_text and not subject_text:
-                raise ValueError("document_text or email_context.subject is required")
             intel = analyze_document(analyzed_text or subject_text)
             email_report = analyze_email_presend(
                 to=list(email_context.get("to") or []),
                 cc=list(email_context.get("cc") or []),
+                bcc=list(email_context.get("bcc") or []),
                 subject=subject_text,
                 body=analyzed_text,
                 attachment_names=list(email_context.get("attachment_names") or []),
@@ -1125,11 +1160,8 @@ class LegalWorkbenchService:
                 has_client_authority=has_client_authority,
             )
         else:
-            if gate not in ("filing", "privilege", "binding"):
-                raise ValueError("gate must be 'filing', 'privilege', or 'binding'")
+            assert gate in ("filing", "privilege", "binding")
             analyzed_text = (document_text or "").strip()
-            if not analyzed_text:
-                raise ValueError("document_text is required when scenario_id is omitted")
             gate_name = gate
             intel = analyze_document(analyzed_text)
             gate_payload, paired_clause_paragraphs = self._build_custom_request(
@@ -1162,6 +1194,20 @@ class LegalWorkbenchService:
             statutory_anchors=result["statutory_anchors"],
             receipt=result["certificate"],
         )
+        if result["verdict"] != "ALLOW" and result["findings"]:
+            raw_steering = result["steering"] or result["reason"]
+            safe_steering = redact_privilege_text(str(raw_steering))[:320] if raw_steering else None
+            self._usage.record_shadow_events(
+                user_digest=user_digest,
+                request_id=result["request_id"],
+                layer=int(result["layer"] or 1),
+                bundle_id=LEGAL_BUNDLE_ID,
+                tool_name=gate_name,
+                findings=result["findings"],
+                statutory_anchors=result["statutory_anchors"],
+                steering_directive=safe_steering,
+                receipt_id=result["receipt_id"],
+            )
 
         # Elevate overall verdict if local intelligence or email pre-send caught a severe risk.
         effective_verdict = result["verdict"]
@@ -1234,6 +1280,7 @@ class LegalWorkbenchService:
                 gate=gate_name,
                 scenario_id=harness_scenario,
                 state_hash=state_hash,
+                user_digest=user_digest,
             )
             with self._harness_lock:
                 checkpoints = SqliteCheckpointStore(self.checkpoint_path)
@@ -1371,13 +1418,19 @@ class LegalWorkbenchService:
             )
 
         entries_out.reverse()
+        scoped_entry_count = len(entries_out) if scoped else count
+        scoped_head_hash = (
+            (str(entries_out[0]["entry_hash"]) if entries_out and entries_out[0].get("entry_hash") else "0" * 64)
+            if scoped
+            else head_hash
+        )
         return {
             "vertical": "legal",
             "mode": self.mode,
             "chain": {
                 "valid": chain_valid,
-                "entry_count": count,
-                "head_hash": head_hash,
+                "entry_count": scoped_entry_count,
+                "head_hash": scoped_head_hash,
                 "problems": chain_problems,
                 "verified_ed25519_receipts": verified_receipts,
             },
@@ -1386,8 +1439,21 @@ class LegalWorkbenchService:
         }
 
     # 4. GET /api/shadow-report
-    def shadow_report(self) -> dict[str, Any]:
-        """Return render_shadow_report() JSON cards with zero privileged text leaks."""
+    def shadow_report(self, *, user_digest: str = LOCAL_USER_DIGEST) -> dict[str, Any]:
+        """Return render_shadow_report() JSON cards scoped strictly per user in hosted mode."""
+        if user_digest != LOCAL_USER_DIGEST:
+            scoped_data = self._usage.build_scoped_shadow_report(
+                user_digest=user_digest,
+                title="ramen legal review summary",
+            )
+            return {
+                "vertical": "legal",
+                "mode": self.mode,
+                "report": scoped_data,
+                "cards": scoped_data.get("top_findings", []),
+                "non_advisory_notice": NON_ADVISORY_NOTICE,
+            }
+
         report = render_shadow_report(
             self._block_store,
             journal=self._journal,

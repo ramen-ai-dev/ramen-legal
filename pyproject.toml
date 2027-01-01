@@ -5,7 +5,7 @@ description = "Non-advisory legal-operations governance API and unified Word/bro
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "ramen-foundry==0.7.0",
+    "ramen-foundry>=0.8.4,<0.9",
     "ramen-ai-core==0.3.6",
     "fastapi>=0.115.0",
     "uvicorn>=0.32.0",

@@ -16,6 +16,7 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from email.utils import parseaddr
 from typing import Any, Literal
 
 from ramen_foundry.legal import scan_privilege_markers
@@ -34,6 +35,7 @@ EMAIL_VERDICT_LABELS: dict[str, str] = {
 }
 
 _EMAIL_DOMAIN_RE = re.compile(r"@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+_STRICT_DOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}$")
 
 _PRIVILEGED_ATTACHMENT_RE = re.compile(
     r"(?i)(?:"
@@ -62,11 +64,29 @@ def get_configured_internal_domains(extra_domains: Sequence[str] = ()) -> tuple[
 
 
 def extract_email_domain(address: str) -> str | None:
-    """Extract normalized lowercase domain from an email address string."""
-    match = _EMAIL_DOMAIN_RE.search(address or "")
-    if not match:
+    """Extract normalized lowercase domain from the real RFC 5322 addr-spec (immune to display-name spoofing)."""
+    if not isinstance(address, str):
         return None
-    return match.group(1).strip().lower().rstrip(".")
+    raw = address.strip()
+    if not raw:
+        return None
+
+    # Use stdlib RFC 5322 parser so '"colleague@firm.example" <attacker@external.invalid>'
+    # yields 'attacker@external.invalid' rather than matching the display name.
+    _, parsed_addr = parseaddr(raw)
+    candidate = parsed_addr.strip()
+    if candidate and "@" in candidate and not any(ch.isspace() for ch in candidate):
+        _, domain_part = candidate.rsplit("@", 1)
+        cleaned = domain_part.strip().lower().rstrip(".")
+        if _STRICT_DOMAIN_RE.match(cleaned):
+            return cleaned
+
+    # Fallback for malformed / non-standard strings: inspect the final @domain occurrence.
+    matches = _EMAIL_DOMAIN_RE.findall(raw)
+    if not matches:
+        return None
+    cleaned = matches[-1].strip().lower().rstrip(".")
+    return cleaned if _STRICT_DOMAIN_RE.match(cleaned) else None
 
 
 @dataclass(frozen=True)
@@ -128,6 +148,7 @@ def analyze_email_presend(
     *,
     to: Sequence[str],
     cc: Sequence[str] = (),
+    bcc: Sequence[str] = (),
     subject: str = "",
     body: str = "",
     attachment_names: Sequence[str] = (),
@@ -136,13 +157,13 @@ def analyze_email_presend(
     has_counsel_signoff: bool = False,
     has_client_authority: bool = False,
 ) -> EmailPreSendReport:
-    """Analyze compose recipients, subject, body, and attachment names with 0 raw text echoed."""
+    """Analyze compose To/CC/BCC recipients, subject, body, and attachment names with 0 raw text echoed."""
     allowed_internal = set(get_configured_internal_domains(internal_domains))
     terms = tuple(t for t in known_confidential_terms if isinstance(t, str) and t.strip())
 
     to_recipients = [r.strip() for r in to if isinstance(r, str) and r.strip()]
     cc_recipients = [r.strip() for r in cc if isinstance(r, str) and r.strip()]
-    all_recipients = [*to_recipients, *cc_recipients]
+    bcc_recipients = [r.strip() for r in bcc if isinstance(r, str) and r.strip()]
     internal_count = 0
     external_count = 0
     to_internal_count = 0
@@ -159,7 +180,7 @@ def analyze_email_presend(
             external_count += 1
             external_domains.add(domain)
 
-    for addr in cc_recipients:
+    for addr in (*cc_recipients, *bcc_recipients):
         domain = extract_email_domain(addr)
         if not domain:
             continue
@@ -171,7 +192,7 @@ def analyze_email_presend(
 
     has_external = external_count > 0
     # Flag mixed internal/external risk when To: includes an internal colleague alongside any external
-    # recipient (classic reply-all / autocomplete mistake), while allowing normal partner CC on external sends.
+    # recipient in To/CC/BCC (classic reply-all / autocomplete / external-BCC mistake).
     mixed = has_external and to_internal_count > 0
 
     subj_scan = scan_privilege_markers(subject, known_confidential_terms=terms)

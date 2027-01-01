@@ -79,20 +79,36 @@ def is_loopback_host(host: str) -> bool:
 
 
 def ensure_private_dir(path: Path) -> Path:
-    """Create directory with 0o700 permissions and tighten existing mode."""
+    """Create directory with 0o700 permissions and tighten existing mode (rejecting symlinks)."""
+    if path.is_symlink():
+        raise PermissionError(f"Refusing symlinked private directory path: {path}")
     path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise PermissionError(f"Refusing symlinked private directory path: {path}")
     os.chmod(path, 0o700)
     return path
 
 
+def _chmod_no_follow(path: Path, mode: int) -> None:
+    """Tighten file permissions to mode using O_NOFOLLOW + fchmod, refusing symlinks."""
+    if path.is_symlink():
+        raise PermissionError(f"Refusing symlinked state file path: {path}")
+    if not path.exists():
+        return
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
 def ensure_private_file(path: Path) -> Path:
-    """Tighten permissions on a sensitive SQLite or JSONL file to 0o600."""
-    if path.exists():
-        os.chmod(path, 0o600)
+    """Tighten permissions on a sensitive SQLite or JSONL file to 0o600 without following symlinks."""
+    _chmod_no_follow(path, 0o600)
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = Path(f"{path}{suffix}")
-        if sidecar.exists():
-            os.chmod(sidecar, 0o600)
+        _chmod_no_follow(sidecar, 0o600)
     return path
 
 
@@ -265,13 +281,11 @@ def inject_boot_payload(html: str, boot_data: Mapping[str, Any]) -> str:
 
 
 def _extract_client_ip(scope: Scope, headers: Mapping[str, str], *, trust_proxy: bool) -> str:
+    """Extract client IP trusting Fly-Client-IP first, then direct peer IP (never leftmost XFF)."""
     if trust_proxy:
         fly_ip = headers.get("fly-client-ip", "").strip()
         if fly_ip:
             return fly_ip
-        xff = headers.get("x-forwarded-for", "").strip()
-        if xff:
-            return xff.split(",")[0].strip()
     client = scope.get("client")
     if client and isinstance(client, (tuple, list)) and client[0]:
         return str(client[0])
@@ -346,9 +360,18 @@ class WorkbenchSecurityMiddleware:
         is_api = path.startswith("/api/")
         is_office_static = is_office_static_asset_path(path) and method in {"GET", "HEAD", "OPTIONS"}
 
-        if self.deployment_mode == "hosted" and is_api and self.require_https_proxy:
+        if self.deployment_mode == "hosted" and is_api:
             forwarded_proto = headers.get("x-forwarded-proto", "").strip().lower()
-            if forwarded_proto and forwarded_proto != "https":
+            if self.require_https_proxy:
+                if forwarded_proto != "https":
+                    await self._reject(
+                        send,
+                        403,
+                        "https_required",
+                        "Hosted API requests must arrive over HTTPS.",
+                    )
+                    return
+            elif forwarded_proto and forwarded_proto != "https":
                 await self._reject(
                     send,
                     403,

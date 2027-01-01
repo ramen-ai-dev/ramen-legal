@@ -160,6 +160,7 @@ async function main() {
       String(appPort),
       "--public-origin",
       baseUrl,
+      "--allow-missing-forwarded-proto-for-tests",
       "--data-dir",
       tmpDataDir,
     ],
@@ -292,8 +293,32 @@ async function main() {
       throw new Error(`Expected 429 on 21st eval, got ${overQuotaRes.status}`);
     }
 
-    // Isolated User B still gets 200
+    // Isolated User B still gets 200 and sees 0 of User A's shadow findings or audit counts
     const userBJwt = signJwt({ sub: "user_hosted_smoke_b" });
+    const userBShadowBefore = await fetch(`${baseUrl}/api/shadow-report`, {
+      headers: {
+        "X-Forwarded-Proto": "https",
+        Authorization: `Bearer ${userBJwt}`,
+      },
+    });
+    const userBShadowJson = await userBShadowBefore.json();
+    if (
+      userBShadowBefore.status !== 200 ||
+      userBShadowJson.report.totals.occurrences !== 0 ||
+      userBShadowJson.cards.length !== 0
+    ) {
+      throw new Error(`Cross-tenant shadow-report leak for User B: ${JSON.stringify(userBShadowJson)}`);
+    }
+    const userBAuditBefore = await fetch(`${baseUrl}/api/audit`, {
+      headers: {
+        "X-Forwarded-Proto": "https",
+        Authorization: `Bearer ${userBJwt}`,
+      },
+    });
+    const userBAuditJson = await userBAuditBefore.json();
+    if (userBAuditBefore.status !== 200 || userBAuditJson.chain.entry_count !== 0) {
+      throw new Error(`Cross-tenant audit chain leak for User B: ${JSON.stringify(userBAuditJson)}`);
+    }
     const userBEval = await fetch(`${baseUrl}/api/evaluate`, {
       method: "POST",
       headers: {

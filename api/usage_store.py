@@ -130,6 +130,22 @@ class SqliteUsageStore:
                     receipt_json TEXT,
                     public_key_kid TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS user_shadow_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_digest TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    layer INTEGER NOT NULL,
+                    bundle_id TEXT,
+                    tool_name TEXT,
+                    finding TEXT NOT NULL,
+                    statutory_anchors_json TEXT NOT NULL,
+                    steering_directive TEXT,
+                    receipt_id TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_user_shadow_digest
+                    ON user_shadow_events (user_digest, created_at);
                 """
             )
 
@@ -326,3 +342,141 @@ class SqliteUsageStore:
                 "public_key_kid": row["public_key_kid"],
             }
         return out
+
+    def record_shadow_events(
+        self,
+        *,
+        user_digest: str,
+        request_id: str,
+        layer: int,
+        bundle_id: str | None,
+        tool_name: str | None,
+        findings: Sequence[str],
+        statutory_anchors: Sequence[str],
+        steering_directive: str | None,
+        receipt_id: str | None,
+    ) -> None:
+        """Persist strictly non-privileged finding codes/anchors scoped to one user_digest."""
+        clean_findings = [str(f).strip() for f in findings if str(f).strip()]
+        if not clean_findings:
+            return
+        ts = self._now().strftime("%Y-%m-%dT%H:%M:%SZ")
+        key = user_digest or LOCAL_USER_DIGEST
+        anchors_json = json.dumps(list(statutory_anchors), ensure_ascii=True)
+        with self._lock:
+            for finding in clean_findings:
+                self._conn.execute(
+                    """
+                    INSERT INTO user_shadow_events (
+                        user_digest, request_id, created_at, layer, bundle_id, tool_name,
+                        finding, statutory_anchors_json, steering_directive, receipt_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        key,
+                        request_id,
+                        ts,
+                        int(layer),
+                        bundle_id,
+                        tool_name,
+                        finding,
+                        anchors_json,
+                        steering_directive,
+                        receipt_id,
+                    ),
+                )
+            self._conn.commit()
+            ensure_private_file(self._path)
+
+    def build_scoped_shadow_report(
+        self,
+        *,
+        user_digest: str,
+        title: str = "ramen legal review summary",
+    ) -> dict[str, Any]:
+        """Render a per-tenant shadow report matching render_shadow_report() schema with 0 cross-tenant data."""
+        key = user_digest or LOCAL_USER_DIGEST
+        generated_at = self._now().strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT created_at, layer, bundle_id, tool_name, finding,
+                       statutory_anchors_json, steering_directive, receipt_id
+                FROM user_shadow_events
+                WHERE user_digest = ?
+                ORDER BY id ASC
+                """,
+                (key,),
+            ).fetchall()
+
+        grouped: dict[tuple[int, str, str], dict[str, Any]] = {}
+        by_tool: dict[str, int] = {}
+        l1_occ = 0
+        l2_occ = 0
+        l1_classes: set[tuple[str, str]] = set()
+        l2_classes: set[tuple[str, str]] = set()
+
+        for row in rows:
+            layer = int(row["layer"] or 1)
+            tool = str(row["tool_name"] or "legal_gate")
+            finding = str(row["finding"])
+            ts = str(row["created_at"])
+            anchors = json.loads(row["statutory_anchors_json"]) if row["statutory_anchors_json"] else []
+
+            by_tool[tool] = by_tool.get(tool, 0) + 1
+            if layer == 1:
+                l1_occ += 1
+                l1_classes.add((tool, finding))
+            else:
+                l2_occ += 1
+                l2_classes.add((tool, finding))
+
+            gkey = (layer, tool, finding)
+            bucket = grouped.get(gkey)
+            if bucket is None:
+                grouped[gkey] = {
+                    "occurrences": 1,
+                    "layer": layer,
+                    "bundle_id": row["bundle_id"],
+                    "tool_name": tool,
+                    "finding": finding,
+                    "statutory_anchors": list(anchors),
+                    "steering_directive": row["steering_directive"],
+                    "first_seen_at": ts,
+                    "last_seen_at": ts,
+                    "last_receipt_id": row["receipt_id"],
+                    "receipt_class": "verified" if row["receipt_id"] else "local_hold",
+                }
+            else:
+                bucket["occurrences"] += 1
+                bucket["last_seen_at"] = ts
+                if row["receipt_id"]:
+                    bucket["last_receipt_id"] = row["receipt_id"]
+                    bucket["receipt_class"] = "verified"
+
+        ranked = sorted(
+            grouped.values(),
+            key=lambda item: (-item["occurrences"], item["layer"], item["finding"]),
+        )
+        top_findings = [{"rank": idx, **card} for idx, card in enumerate(ranked, start=1)]
+
+        return {
+            "schema": "ramen-foundry.shadow-report/1",
+            "title": title,
+            "generated_at": generated_at,
+            "totals": {
+                "occurrences": len(rows),
+                "candidates": len(rows),
+                "distinct_classes": len(grouped),
+                "trial_occurrences": 0,
+            },
+            "by_layer": {
+                "layer_1_local_holds": {"occurrences": l1_occ, "classes": len(l1_classes)},
+                "layer_2_live_blocks": {"occurrences": l2_occ, "classes": len(l2_classes)},
+            },
+            "by_tool": by_tool,
+            "top_findings": top_findings,
+            "notes": [
+                "Scoped strictly to the authenticated account digest; zero raw privileged text stored."
+            ],
+        }

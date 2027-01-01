@@ -47,10 +47,12 @@ def _tracked_source_files() -> list[Path]:
                     files.append(path)
     for top in (
         "README.md",
+        "SECURITY.md",
         "pyproject.toml",
         "Dockerfile",
         "fly.toml",
         ".github/workflows/ci.yml",
+        ".github/workflows/close-external-prs.yml",
         "web/index.html",
         "word-addin/manifest.xml",
         "word-addin/manifest.prod.xml",

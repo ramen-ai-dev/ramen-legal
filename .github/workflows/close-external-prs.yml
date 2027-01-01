@@ -1,0 +1,36 @@
+name: Close External Pull Requests
+
+on:
+  pull_request_target:
+    types:
+      - opened
+
+permissions:
+  pull-requests: write
+
+jobs:
+  close-external-pr:
+    name: Close pull requests from external forks
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Comment and close external pull request
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body:
+                "Thank you for your interest in ramen legal. External pull requests are not accepted in this repository. " +
+                "For security reports, please use GitHub Private Vulnerability Reporting or email contact@ramenai.dev (see SECURITY.md)."
+            });
+            await github.rest.pulls.update({
+              owner,
+              repo,
+              pull_number: issue_number,
+              state: "closed"
+            });

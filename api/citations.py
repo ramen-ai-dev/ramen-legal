@@ -29,6 +29,7 @@ COURTLISTENER_LOOKUP_URL = "https://www.courtlistener.com/api/rest/v4/citation-l
 GOVINFO_SEARCH_URL = "https://api.govinfo.gov/search"
 ECFR_TITLES_URL = "https://www.ecfr.gov/api/versioner/v1/titles.json"
 ECFR_ANCESTRY_TEMPLATE = "https://www.ecfr.gov/api/versioner/v1/ancestry/{date}/title-{title}.json"
+MAX_LIVE_CITATIONS_PER_REQUEST = 15
 CITATION_DISCLAIMER = (
     "Existence lookup confirms whether a citation resolves in public records and does not "
     "replace full subsequent-treatment or citator review."
@@ -271,7 +272,7 @@ def _lookup_courtlistener(
         abs_url = cluster.get("absolute_url")
         full_url = (
             f"https://www.courtlistener.com{abs_url}"
-            if isinstance(abs_url, str) and abs_url.startswith("/")
+            if isinstance(abs_url, str) and abs_url.startswith("/") and not abs_url.startswith("//")
             else None
         )
         return CitationCheckResult(
@@ -309,12 +310,12 @@ def _lookup_courtlistener(
 
 def _lookup_govinfo_usc(
     citation: ExtractedCitation,
-    client: httpx.Client,
+    client: httpx.Client | None,
     *,
     api_key: str | None = None,
 ) -> CitationCheckResult:
     """Verify a U.S.C. section via GovInfo API using optional process-env GOVINFO_API_KEY."""
-    if not api_key:
+    if not api_key or client is None:
         return CitationCheckResult(
             citation=citation.citation,
             kind=citation.kind,
@@ -601,10 +602,12 @@ def verify_citations(
     allow_live_lookup: bool = False,
     http_client: httpx.Client | None = None,
     timeout_seconds: float = 6.0,
+    max_live_lookups: int = MAX_LIVE_CITATIONS_PER_REQUEST,
 ) -> dict[str, Any]:
-    """Extract and optionally verify citations with strict three-valued outcomes."""
+    """Extract and optionally verify citations with strict three-valued outcomes and lookup cap."""
     extracted = extract_citations(text, paragraphs=paragraphs)
     results: list[CitationCheckResult] = []
+    live_cap = max(0, int(max_live_lookups))
 
     if not extracted:
         return {
@@ -620,7 +623,7 @@ def verify_citations(
     cl_token = _process_env_token("COURTLISTENER_API_TOKEN") if allow_live_lookup else None
     govinfo_key = _process_env_token("GOVINFO_API_KEY") if allow_live_lookup else None
 
-    needs_client = allow_live_lookup and any(
+    needs_client = allow_live_lookup and live_cap > 0 and any(
         c.kind in ("case", "cfr") or (c.kind == "usc" and govinfo_key is not None)
         for c in extracted
     )
@@ -628,12 +631,13 @@ def verify_citations(
     client = (
         http_client
         if http_client is not None
-        else (httpx.Client(timeout=timeout_seconds, follow_redirects=True) if owns_client else None)
+        else (httpx.Client(timeout=timeout_seconds, follow_redirects=False) if owns_client else None)
     )
 
     try:
         ecfr_dates: dict[str, str] | None = None
         ecfr_fetched = False
+        live_lookups_used = 0
 
         for cit in extracted:
             if cit.kind == "placeholder":
@@ -666,9 +670,26 @@ def verify_citations(
                 )
             elif cit.kind == "usc":
                 if govinfo_key and client is not None:
-                    results.append(_lookup_govinfo_usc(cit, client, api_key=govinfo_key))
+                    if live_lookups_used >= live_cap:
+                        results.append(
+                            CitationCheckResult(
+                                citation=cit.citation,
+                                kind=cit.kind,
+                                status="Unverified",
+                                paragraph_index=cit.paragraph_index,
+                                section_ref=cit.section_ref,
+                                source="Lookup Cap",
+                                detail=(
+                                    f"Live citation lookup cap reached ({live_cap} per request); "
+                                    "verify remaining authorities manually."
+                                ),
+                            )
+                        )
+                    else:
+                        live_lookups_used += 1
+                        results.append(_lookup_govinfo_usc(cit, client, api_key=govinfo_key))
                 else:
-                    results.append(_lookup_govinfo_usc(cit, client or httpx.Client(), api_key=None))
+                    results.append(_lookup_govinfo_usc(cit, None, api_key=None))
             elif client is None:
                 results.append(
                     CitationCheckResult(
@@ -681,9 +702,26 @@ def verify_citations(
                         detail="Citation verification client unavailable; confirm manually.",
                     )
                 )
+            elif live_lookups_used >= live_cap:
+                results.append(
+                    CitationCheckResult(
+                        citation=cit.citation,
+                        kind=cit.kind,
+                        status="Unverified",
+                        paragraph_index=cit.paragraph_index,
+                        section_ref=cit.section_ref,
+                        source="Lookup Cap",
+                        detail=(
+                            f"Live citation lookup cap reached ({live_cap} per request); "
+                            "verify remaining authorities manually."
+                        ),
+                    )
+                )
             elif cit.kind == "case":
+                live_lookups_used += 1
                 results.append(_lookup_courtlistener(cit, client, api_token=cl_token))
             elif cit.kind == "cfr":
+                live_lookups_used += 1
                 if not ecfr_fetched:
                     ecfr_dates = _fetch_ecfr_title_dates(client)
                     ecfr_fetched = True

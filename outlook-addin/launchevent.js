@@ -18,9 +18,57 @@
   var BINDING_RISK_RE =
     /\b(?:accept(?:s|ing)?\s+(?:the\s+)?(?:binding\s+)?settlement|waive(?:s|r|ing)?\s+(?:all\s+)?(?:legal\s+)?(?:rights|claims)|without\s+(?:prior\s+)?(?:client|signatory)\s+(?:approval|authority|consent|authorization)|binding\s+release\s+of\s+all\s+claims)\b/i;
 
+  var STRICT_DOMAIN_RE =
+    /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}$/;
+
   function extractDomain(email) {
-    var m = /@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/.exec(email || "");
-    return m ? m[1].toLowerCase() : null;
+    if (typeof email !== "string") {
+      return null;
+    }
+    var raw = email.trim();
+    if (!raw) {
+      return null;
+    }
+    // Extract the final angle-bracketed addr-spec if present so display-name strings like
+    // '"colleague@firm.example" <attacker@external.invalid>' resolve to external.invalid.
+    var candidate = raw;
+    var angleMatches = raw.match(/<([^<>]+)>/g);
+    if (angleMatches && angleMatches.length > 0) {
+      var lastBracket = angleMatches[angleMatches.length - 1];
+      candidate = lastBracket.slice(1, -1).trim();
+    } else {
+      candidate = raw.replace(/"[^"]*"/g, " ").trim();
+    }
+    var atIdx = candidate.lastIndexOf("@");
+    if (atIdx !== -1) {
+      var domain = candidate
+        .slice(atIdx + 1)
+        .trim()
+        .replace(/\.+$/, "")
+        .toLowerCase();
+      if (STRICT_DOMAIN_RE.test(domain)) {
+        return domain;
+      }
+    }
+    // Final fallback: last @domain token in raw string.
+    var allMatches = raw.match(/@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g);
+    if (!allMatches || allMatches.length === 0) {
+      return null;
+    }
+    var tail = allMatches[allMatches.length - 1]
+      .slice(1)
+      .replace(/\.+$/, "")
+      .toLowerCase();
+    return STRICT_DOMAIN_RE.test(tail) ? tail : null;
+  }
+
+  function recipientAddress(entry) {
+    if (!entry) return "";
+    if (typeof entry === "string") return entry;
+    if (typeof entry === "object" && typeof entry.emailAddress === "string") {
+      return entry.emailAddress;
+    }
+    return "";
   }
 
   function getAsyncValue(target, arg) {
@@ -88,7 +136,7 @@
     });
   }
 
-  function evaluateLocally(toList, ccList, subject, body, attachmentNames) {
+  function evaluateLocally(toList, ccList, bccList, subject, body, attachmentNames) {
     var internalSet = {};
     for (var i = 0; i < DEFAULT_INTERNAL_DOMAINS.length; i += 1) {
       internalSet[DEFAULT_INTERNAL_DOMAINS[i]] = true;
@@ -96,11 +144,12 @@
 
     var toArr = Array.isArray(toList) ? toList : [];
     var ccArr = Array.isArray(ccList) ? ccList : [];
+    var bccArr = Array.isArray(bccList) ? bccList : [];
     var externalCount = 0;
     var toInternalCount = 0;
 
     for (var t = 0; t < toArr.length; t += 1) {
-      var toAddr = typeof toArr[t] === "string" ? toArr[t] : toArr[t].emailAddress;
+      var toAddr = recipientAddress(toArr[t]);
       var toDomain = extractDomain(toAddr);
       if (!toDomain) continue;
       if (internalSet[toDomain]) {
@@ -110,8 +159,9 @@
       }
     }
 
-    for (var c = 0; c < ccArr.length; c += 1) {
-      var ccAddr = typeof ccArr[c] === "string" ? ccArr[c] : ccArr[c].emailAddress;
+    var secondaryArr = ccArr.concat(bccArr);
+    for (var c = 0; c < secondaryArr.length; c += 1) {
+      var ccAddr = recipientAddress(secondaryArr[c]);
       var ccDomain = extractDomain(ccAddr);
       if (!ccDomain) continue;
       if (!internalSet[ccDomain]) {
@@ -120,8 +170,8 @@
     }
 
     var hasExternal = externalCount > 0;
-    // Align with api/email_presend.py: flag mixed recipients when To: mixes internal and external
-    // addresses, while allowing a supervising partner in CC on an approved external email.
+    // Align with api/email_presend.py: flag mixed recipients when To: includes an internal
+    // colleague alongside any external recipient in To/CC/BCC.
     var mixed = hasExternal && toInternalCount > 0;
 
     var hasPrivText =
@@ -131,8 +181,10 @@
       IMPLIED_PRIV_RE.test(body || "");
 
     var privAttachments = 0;
-    for (var a = 0; a < (attachmentNames || []).length; a += 1) {
-      if (PRIV_ATTACHMENT_RE.test(attachmentNames[a] || "")) {
+    var attArr = Array.isArray(attachmentNames) ? attachmentNames : [];
+    for (var a = 0; a < attArr.length; a += 1) {
+      var attName = typeof attArr[a] === "string" ? attArr[a] : "";
+      if (attName && PRIV_ATTACHMENT_RE.test(attName)) {
         privAttachments += 1;
       }
     }
@@ -219,6 +271,7 @@
       Promise.all([
         getAsyncValue(item.to),
         getAsyncValue(item.cc),
+        getAsyncValue(item.bcc),
         getAsyncValue(item.subject),
         getAsyncValue(item.body, textCoercion),
         getAttachmentNamesAsync(item),
@@ -226,11 +279,12 @@
         .then(function (values) {
           var toList = Array.isArray(values[0]) ? values[0] : [];
           var ccList = Array.isArray(values[1]) ? values[1] : [];
-          var subject = typeof values[2] === "string" ? values[2] : "";
-          var body = typeof values[3] === "string" ? values[3] : "";
-          var attachmentNames = Array.isArray(values[4]) ? values[4] : [];
+          var bccList = Array.isArray(values[2]) ? values[2] : [];
+          var subject = typeof values[3] === "string" ? values[3] : "";
+          var body = typeof values[4] === "string" ? values[4] : "";
+          var attachmentNames = Array.isArray(values[5]) ? values[5] : [];
 
-          var decision = evaluateLocally(toList, ccList, subject, body, attachmentNames);
+          var decision = evaluateLocally(toList, ccList, bccList, subject, body, attachmentNames);
           completeSmartAlert(event, decision);
         })
         .catch(function () {

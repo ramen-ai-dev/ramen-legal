@@ -979,7 +979,7 @@ wheels = [
 
 [[package]]
 name = "ramen-foundry"
-version = "0.7.0"
+version = "0.8.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
@@ -990,9 +990,9 @@ dependencies = [
     { name = "ramen-ai-core" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8f/6f/0c32ccb034dc181f3309cbb0ed941e3c0bb6f619debc6935447acbf981f6/ramen_foundry-0.7.0.tar.gz", hash = "sha256:6a59a71ae2ce15e47bd40808616a90718f9fe2e708e870762ae164132f11916d", size = 413090 }
+sdist = { url = "https://files.pythonhosted.org/packages/19/e2/cde7093dd3db5c9027bc82070049df1c4798e1c5adb4d41d976b2793cebc/ramen_foundry-0.8.4.tar.gz", hash = "sha256:34d32c7147da67d8850100df9bcb9ea5cd57f9fd8b3ac3206e0c8b8be20f8b4c", size = 440616 }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a2/56/f1117dfd46d65b68ba45b613ddea43c54856af0ce8b096ce9c5b97f2890b/ramen_foundry-0.7.0-py3-none-any.whl", hash = "sha256:ec812dc87bd1b18fd01a8190b245756f3f3da30accaabd0b8f79eab4a70b8c6a", size = 329870 },
+    { url = "https://files.pythonhosted.org/packages/09/5e/69759900c105c100a8e22884ad49bd05cf138d17687aa7d4d73e8e9a564d/ramen_foundry-0.8.4-py3-none-any.whl", hash = "sha256:c67772bec03bae9d4bbe534d8d0c171c14e18d01372ae026d30196c0d7da5aad", size = 358014 },
 ]
 
 [[package]]
@@ -1016,7 +1016,7 @@ dev = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "ramen-ai-core", specifier = "==0.3.6" },
-    { name = "ramen-foundry", specifier = "==0.7.0" },
+    { name = "ramen-foundry", specifier = ">=0.8.4,<0.9" },
     { name = "uvicorn", specifier = ">=0.32.0" },
 ]
 

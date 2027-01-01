@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 
 DEFAULT_CLOCK_SKEW_LEEWAY_SECONDS = 30.0
+DEFAULT_JWKS_REFRESH_COOLDOWN_SECONDS = 30.0
 
 
 class AuthError(Exception):
@@ -85,6 +86,7 @@ class ClerkJwksVerifier:
         audience: str | None = None,
         cache_ttl_seconds: float = 300.0,
         leeway_seconds: float = DEFAULT_CLOCK_SKEW_LEEWAY_SECONDS,
+        refresh_cooldown_seconds: float = DEFAULT_JWKS_REFRESH_COOLDOWN_SECONDS,
         timeout_seconds: float = 5.0,
         clock: Callable[[], float] | None = None,
         transport: httpx.BaseTransport | None = None,
@@ -98,12 +100,14 @@ class ClerkJwksVerifier:
         self._audience = audience.strip() if isinstance(audience, str) and audience.strip() else None
         self._cache_ttl = max(10.0, float(cache_ttl_seconds))
         self._leeway = max(0.0, float(leeway_seconds))
+        self._refresh_cooldown = max(0.0, float(refresh_cooldown_seconds))
         self._timeout = max(1.0, float(timeout_seconds))
         self._clock = clock or time.time
         self._transport = transport
         self._lock = threading.Lock()
         self._keys: dict[str, rsa.RSAPublicKey] = {}
         self._fetched_at: float = 0.0
+        self._last_refresh_attempt: float = 0.0
 
     @classmethod
     def from_env(
@@ -178,6 +182,16 @@ class ClerkJwksVerifier:
         with self._lock:
             if self._keys and (now - self._fetched_at) < self._cache_ttl and kid in self._keys:
                 return self._keys[kid]
+            if (
+                self._keys
+                and self._refresh_cooldown > 0.0
+                and (now - self._last_refresh_attempt) < self._refresh_cooldown
+            ):
+                raise AuthError(
+                    "Signing key identifier is not recognized.",
+                    reason_code="unknown_kid",
+                )
+            self._last_refresh_attempt = now
         keys = self._refresh_jwks()
         key = keys.get(kid)
         if key is None:

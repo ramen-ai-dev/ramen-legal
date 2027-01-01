@@ -580,6 +580,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Additional Origin allowlist entry (useful for local hosted smoke testing).",
     )
     parser.add_argument(
+        "--allow-missing-forwarded-proto-for-tests",
+        action="store_true",
+        help="Test-only flag allowing omitted X-Forwarded-Proto in local non-TLS hosted smoke tests.",
+    )
+    parser.add_argument(
         "--data-dir",
         type=Path,
         default=None,
@@ -635,6 +640,11 @@ def main(argv: list[str] | None = None) -> None:
         port=bind_port,
         public_origin=args.public_origin,
         data_dir=args.data_dir,
+        require_https_proxy=(
+            False
+            if (deployment_mode == "hosted" and args.allow_missing_forwarded_proto_for_tests)
+            else None
+        ),
         extra_allowed_hosts=args.allow_host,
         extra_allowed_origins=args.allow_origin,
         extra_frame_ancestors=args.allow_frame_ancestor,

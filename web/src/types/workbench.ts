@@ -38,6 +38,7 @@ export interface EmailPreSendScenario {
 export interface EmailContextPayload {
   to: string[];
   cc: string[];
+  bcc?: string[];
   subject: string;
   attachment_names: string[];
   internal_domains: string[];

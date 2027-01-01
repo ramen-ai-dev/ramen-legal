@@ -17,6 +17,9 @@ from ramen_foundry.legal import has_unresolved_cite_placeholders, scan_privilege
 
 DocumentStatus = Literal["Verified", "Flagged", "Unverified: Manual Review"]
 
+MAX_PARAGRAPHS = 500
+MAX_DEFINED_TERMS = 100
+
 _SECTION_HEADING_RE = re.compile(
     r"^\s*(?:(?P<sec>(?:Section|Article|Paragraph)\s+[0-9IVX]+(?:\.[0-9]+)*)|(?P<num>\d+(?:\.\d+)*))\s*[.):-]?\s*(?P<heading>[A-Z][A-Za-z0-9 &/'-]{2,70}?)(?:\s*[.:]\s+|\s*\n|$)"
 )
@@ -301,16 +304,18 @@ def analyze_document(
     known_confidential_terms: Sequence[str] = (),
 ) -> DocumentIntelligence:
     """Run local structural, cross-clause, and implied-privilege analysis (zero cloud calls)."""
-    paragraphs = parse_paragraphs(text)
+    paragraphs = parse_paragraphs(text)[:MAX_PARAGRAPHS]
     if not paragraphs:
         return DocumentIntelligence((), (), (), (), (), (), ())
 
-    # 1. Index sections and extract defined terms.
+    # 1. Index sections and extract defined terms (bounded to prevent quadratic CPU spikes).
     section_to_para: dict[str, ParsedParagraph] = {}
     defined_map: dict[str, DefinedTerm] = {}
     for para in paragraphs:
         if para.section_ref:
             section_to_para[_normalize_ref(para.section_ref)] = para
+        if len(defined_map) >= MAX_DEFINED_TERMS:
+            continue
         found_terms: list[str] = []
         for m in _DEFINED_TERM_RE.finditer(para.text):
             found_terms.append(m.group(1).strip())
@@ -326,6 +331,16 @@ def analyze_document(
                     has_exclusion=bool(_EXCLUSION_DEF_RE.search(para.text)),
                     has_cap=bool(_CAP_DEF_RE.search(para.text)),
                 )
+                if len(defined_map) >= MAX_DEFINED_TERMS:
+                    break
+
+    # Precompile a single combined regex once across all extracted defined terms.
+    combined_term_re: re.Pattern[str] | None = None
+    if defined_map:
+        ordered_terms = sorted(defined_map.values(), key=lambda d: len(d.term), reverse=True)
+        combined_term_re = re.compile(
+            r"(?i)(?<!\w)(" + "|".join(re.escape(d.term) for d in ordered_terms) + r")(?!\w)"
+        )
 
     # 2. Build cross-clause dependency graph and detect contradictions.
     links: list[DependencyLink] = []
@@ -353,50 +368,58 @@ def analyze_document(
                         )
                     )
 
-        # Defined-term usage links & cross-clause contradiction checks
-        for defn in defined_map.values():
-            if defn.paragraph_index == para.index:
-                continue
-            term_pat = re.compile(r"(?i)(?<!\w)" + re.escape(defn.term) + r"(?!\w)")
-            if not term_pat.search(para.text):
-                continue
-            key = (para.index, defn.paragraph_index, "defined_term", defn.term)
-            if key not in seen_links:
-                seen_links.add(key)
-                links.append(
-                    DependencyLink(
-                        source_paragraph=para.index,
-                        source_section=para.section_ref,
-                        target_paragraph=defn.paragraph_index,
-                        target_section=defn.section_ref,
-                        link_type="defined_term",
-                        label=defn.term,
-                    )
-                )
-
-            if (defn.has_exclusion or defn.has_cap) and _OVERRIDE_INC_RE.search(para.text):
-                ckey = (defn.paragraph_index, para.index, defn.term)
-                if ckey not in seen_contradictions:
-                    seen_contradictions.add(ckey)
-                    def_loc = defn.section_ref or f"Paragraph {defn.paragraph_index}"
-                    op_loc = para.section_ref or f"Paragraph {para.index}"
-                    contradictions.append(
-                        CrossClauseContradiction(
-                            code="CROSS_CLAUSE_CONTRADICTION",
-                            definition_paragraph=defn.paragraph_index,
-                            operative_paragraph=para.index,
-                            term=defn.term,
-                            summary=(
-                                f"{op_loc} conflicts with {def_loc} on the defined term "
-                                f'"{defn.term}" (overrides defined exclusions or liability cap).'
-                            ),
-                            recommended_action=(
-                                f"Reconcile {op_loc} with the definition in {def_loc} before "
-                                "circulating or signing."
-                            ),
-                            paired_paragraphs=(defn.paragraph_index, para.index),
+        # Defined-term usage links & cross-clause contradiction checks (single linear pass).
+        if combined_term_re is not None:
+            has_override_inc: bool | None = None
+            matched_keys: set[str] = set()
+            for term_match in combined_term_re.finditer(para.text):
+                tkey = term_match.group(1).lower()
+                if tkey in matched_keys:
+                    continue
+                matched_keys.add(tkey)
+                defn = defined_map.get(tkey)
+                if defn is None or defn.paragraph_index == para.index:
+                    continue
+                key = (para.index, defn.paragraph_index, "defined_term", defn.term)
+                if key not in seen_links:
+                    seen_links.add(key)
+                    links.append(
+                        DependencyLink(
+                            source_paragraph=para.index,
+                            source_section=para.section_ref,
+                            target_paragraph=defn.paragraph_index,
+                            target_section=defn.section_ref,
+                            link_type="defined_term",
+                            label=defn.term,
                         )
                     )
+
+                if defn.has_exclusion or defn.has_cap:
+                    if has_override_inc is None:
+                        has_override_inc = bool(_OVERRIDE_INC_RE.search(para.text))
+                    if has_override_inc:
+                        ckey = (defn.paragraph_index, para.index, defn.term)
+                        if ckey not in seen_contradictions:
+                            seen_contradictions.add(ckey)
+                            def_loc = defn.section_ref or f"Paragraph {defn.paragraph_index}"
+                            op_loc = para.section_ref or f"Paragraph {para.index}"
+                            contradictions.append(
+                                CrossClauseContradiction(
+                                    code="CROSS_CLAUSE_CONTRADICTION",
+                                    definition_paragraph=defn.paragraph_index,
+                                    operative_paragraph=para.index,
+                                    term=defn.term,
+                                    summary=(
+                                        f"{op_loc} conflicts with {def_loc} on the defined term "
+                                        f'"{defn.term}" (overrides defined exclusions or liability cap).'
+                                    ),
+                                    recommended_action=(
+                                        f"Reconcile {op_loc} with the definition in {def_loc} before "
+                                        "circulating or signing."
+                                    ),
+                                    paired_paragraphs=(defn.paragraph_index, para.index),
+                                )
+                            )
 
     # 3. Explicit + implied privilege detection (strictly categories & paragraph indices only).
     privilege_signals: list[PrivilegeSignal] = []

@@ -17,6 +17,7 @@ class EmailContext(BaseModel):
 
     to: list[str] = Field(default_factory=list, max_length=64)
     cc: list[str] = Field(default_factory=list, max_length=64)
+    bcc: list[str] = Field(default_factory=list, max_length=64)
     subject: str = Field(default="", max_length=512)
     attachment_names: list[str] = Field(default_factory=list, max_length=32)
     internal_domains: list[str] = Field(default_factory=list, max_length=32)
@@ -92,8 +93,8 @@ def build_workbench_router(service: LegalWorkbenchService) -> APIRouter:
         return service.audit(user_digest=_request_user_digest(request))
 
     @router.get("/shadow-report")
-    def get_shadow_report() -> dict[str, Any]:
-        return service.shadow_report()
+    def get_shadow_report(request: Request) -> dict[str, Any]:
+        return service.shadow_report(user_digest=_request_user_digest(request))
 
     @router.get("/usage")
     def get_usage(request: Request) -> dict[str, Any]:
